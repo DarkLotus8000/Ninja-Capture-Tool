@@ -2175,23 +2175,43 @@ class CaptureStore:
         )
         return "conflict"
 
-    def abort_all(self) -> None:
+    def abort_all(self, *, intentional_shutdown: bool = False) -> None:
         self.close_saving_progress_heartbeat()
         with self.lock:
             writers = list(self.active_writers)
-        for writer in writers:
-            received = writer.size
-            expected = writer.expected_size
-            path = writer.url_path
-            provenance = self._writer_log_provenance(writer)
-            writer.abort()
-            self.record_incomplete(
-                path,
-                expected,
-                received,
-                "capture session stopped before the response completed",
-                file_suffix=provenance,
+        if intentional_shutdown and writers:
+            for writer in writers:
+                received = writer.size
+                path = writer.url_path
+                provenance = self._writer_log_provenance(writer)
+                writer.abort()
+                detail = f"Discarded in-progress response during shutdown: {path} ({format_bytes(received)} received)"
+                if provenance is not None:
+                    detail += f" | {provenance}"
+                self.debug_log(detail)
+            with self.lock:
+                self.manifest["incomplete_responses"] = (
+                    int(self.manifest.get("incomplete_responses", 0)) + len(writers)
+                )
+                self._persist_manifest(force=True)
+            noun = "response was" if len(writers) == 1 else "responses were"
+            self.log(
+                f"WARNING: {len(writers)} in-progress {noun} discarded because the capture was stopped."
             )
+        else:
+            for writer in writers:
+                received = writer.size
+                expected = writer.expected_size
+                path = writer.url_path
+                provenance = self._writer_log_provenance(writer)
+                writer.abort()
+                self.record_incomplete(
+                    path,
+                    expected,
+                    received,
+                    "capture session stopped before the response completed",
+                    file_suffix=provenance,
+                )
         self.close_metadata()
 
 class CaptureWriter:
@@ -2327,6 +2347,7 @@ class CaptureAddon:
         self._session_lock = threading.Lock()
         self._rotation_thread: threading.Thread | None = None
         self._rotation_stop = threading.Event()
+        self._shutdown_requested = threading.Event()
         self._debug_value = debug
         self._worker_protocol_enabled = worker_protocol_enabled
         self.global_debug = debug == "global"
@@ -2650,6 +2671,9 @@ class CaptureAddon:
                 file_suffix=provenance,
             )
 
+    def request_shutdown(self) -> None:
+        self._shutdown_requested.set()
+
     def done(self) -> None:
         self._rotation_stop.set()
         # Synchronize with a rotation that may already be inside the cutover
@@ -2662,7 +2686,7 @@ class CaptureAddon:
         if thread is not None and thread is not threading.current_thread():
             thread.join()
         with self._session_lock:
-            self.store.abort_all()
+            self.store.abort_all(intentional_shutdown=self._shutdown_requested.is_set())
 
 def run_frozen_capture_smoke_test() -> int:
     """Exercise the bundled CaptureWriter path inside the frozen executable."""

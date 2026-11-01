@@ -2313,12 +2313,40 @@ class CaptureTests(NctTestBase):
             addon = capture.CaptureAddon(session, self.manifest_path_for(session))
             writer = addon.store.begin("https://content.warframe.com/a.bin", 200, 100)
             writer.feed(b"partial")
-            with contextlib.redirect_stdout(io.StringIO()):
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
                 addon.done()
             self.assertFalse(writer.temporary.exists())
             self.assertFalse(addon.store.active_writers)
+            self.assertIn("ERROR: Incomplete response for /a.bin", output.getvalue())
             manifest = json.loads(self.manifest_path_for(session).read_text(encoding="utf-8"))
             self.assertEqual(manifest["incomplete_responses"], 1)
+
+    def test_addon_controlled_shutdown_aggregates_active_partial_writers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            session = self.make_session(Path(tmp))
+            addon = capture.CaptureAddon(session, self.manifest_path_for(session), debug=True)
+            first = addon.store.begin("https://content.warframe.com/a.bin", 200, 100)
+            second = addon.store.begin("https://content.warframe.com/b.bin", 200, 200)
+            first.feed(b"partial-a")
+            second.feed(b"partial-b")
+            addon.request_shutdown()
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                addon.done()
+            text = output.getvalue()
+            self.assertFalse(first.temporary.exists())
+            self.assertFalse(second.temporary.exists())
+            self.assertFalse(addon.store.active_writers)
+            self.assertNotIn("ERROR: Incomplete response", text)
+            self.assertIn(
+                "WARNING: 2 in-progress responses were discarded because the capture was stopped.",
+                text,
+            )
+            self.assertIn("[Debug] Discarded in-progress response during shutdown: /a.bin", text)
+            self.assertIn("[Debug] Discarded in-progress response during shutdown: /b.bin", text)
+            manifest = json.loads(self.manifest_path_for(session).read_text(encoding="utf-8"))
+            self.assertEqual(manifest["incomplete_responses"], 2)
 
     def test_responseheaders_only_streams_complete_200_responses(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

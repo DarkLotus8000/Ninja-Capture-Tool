@@ -28,7 +28,7 @@ Don't use Process Monitor while using Local Capture, to prevent crashing. If Loc
 
 Persistent settings are stored in `config.json`; command-line options override them for the current run.
 
-For an **Update Patch**, start from the original, unupdated Steam manifest base for that content update and make sure to download files for all languages & DirectX versions by changing the launcher settings and letting it finish downloading. Consider keeping a separate untouched copy of the Steam base so it can be reused for later Update Patches without downloading the full base again. Capturing **Stripped Assets** from an already updated installation does not require an original Steam base. If needed, a registered base can be checked first with [Ninja Patch Tool's `verify_base`](https://github.com/DarkLotus8000/Ninja-Patch-Tool#verify-a-base) command.
+For an **Update Patch**, start from the original, unupdated Steam manifest base for that content update and make sure to download files for all languages & DirectX versions by changing the launcher settings and letting it finish downloading. Consider keeping a separate untouched copy of the Steam base so it can be reused for later Update Patches without downloading the full base again. If needed, a Steam base can be checked first with [Ninja Patch Tool's `verify_base`](https://github.com/DarkLotus8000/Ninja-Patch-Tool#verify-a-base) command. Capturing **Stripped Assets** does not require an original Steam base, but some assets such as ability videos should be captured from a fresh Warframe installation where those assets have not already been cached by the game, as viewing them again may not trigger another network request.
 
 ## Options
 

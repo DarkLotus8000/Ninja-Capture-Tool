@@ -370,6 +370,7 @@ async def run_proxy_worker(
                 if message_type == "drain":
                     capture_addon.store.request_drain()
                 elif message_type == "shutdown":
+                    capture_addon.request_shutdown()
                     return
                 elif message_type == "rotate":
                     token = str(message.get("token", ""))

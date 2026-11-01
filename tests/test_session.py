@@ -317,8 +317,11 @@ class SessionTests(NctTestBase):
         restart_worker.assert_called_once()
         text = output.getvalue()
         self.assertIn("[Config] Debug: Off -> Global", text)
-        self.assertIn("Global debug can log hostnames and IP addresses", text)
-        self.assertIn("review the session capture log before sharing it.", text)
+        self.assertIn(
+            "Global debug can log hostnames and IP addresses from unrelated local applications.\n"
+            "Review the session capture log before sharing it.\n",
+            text,
+        )
         self.assertNotIn("timestamped capture log", text)
         self.assertNotIn("[Privacy]", text)
 
@@ -1611,8 +1614,11 @@ class SessionTests(NctTestBase):
             self.assertLess(console.index("Mode: Local Capture"), console.index("Debug: Global"))
             self.assertNotIn("Processes:", console)
             self.assertNotIn("DNS types:", console)
-            self.assertIn("Global debug can log hostnames and IP addresses", console)
-            self.assertIn("review the session capture log before sharing it.", console)
+            self.assertIn(
+                "Global debug can log hostnames and IP addresses from unrelated local applications.\n"
+                "Review the session capture log before sharing it.\n",
+                console,
+            )
             self.assertNotIn("timestamped capture log", console)
             self.assertNotIn("[Privacy]", console)
 

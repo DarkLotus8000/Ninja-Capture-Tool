@@ -1467,10 +1467,8 @@ class CaptureSession(LiveTrackingMixin):
         if old_options["capture_mode"] != new_options["capture_mode"]:
             runtime.set_console_title(str(new_options["capture_mode"]))
         if old_options["debug"] != "global" and new_options["debug"] == "global":
-            self.console(
-                "Global debug can log hostnames and IP addresses from unrelated local applications; "
-                "review the session capture log before sharing it."
-            )
+            self.console("Global debug can log hostnames and IP addresses from unrelated local applications.")
+            self.console("Review the session capture log before sharing it.")
         self.console("")
         return False
 
@@ -1789,10 +1787,8 @@ class CaptureSession(LiveTrackingMixin):
         debug_value = self.options["debug"]
         self.console(f"Debug: {'Global' if debug_value == 'global' else 'On' if bool(debug_value) else 'Off'}")
         if debug_value == "global":
-            self.console(
-                "Global debug can log hostnames and IP addresses from unrelated local applications; "
-                "review the session capture log before sharing it."
-            )
+            self.console("Global debug can log hostnames and IP addresses from unrelated local applications.")
+            self.console("Review the session capture log before sharing it.")
         if free_space <= 1024 * 1024 * 1024:
             self.log(f"WARNING: Only {common.format_bytes(free_space)} of free space remains on the output drive.")
         if runtime.ensure_mitmproxy_ca_trusted():
