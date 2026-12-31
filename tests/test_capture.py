@@ -507,7 +507,7 @@ class CaptureTests(NctTestBase):
             )
             self.assertEqual(opener.open.call_args.kwargs["timeout"], 10)
             self.assertEqual(request.get_header("Accept-encoding"), "identity")
-            self.assertEqual(request.get_header("User-agent"), capture.MANUAL_H_CACHE_USER_AGENT)
+            self.assertEqual(request.get_header("User-agent"), capture.CDN_USER_AGENT)
             self.assertTrue(request.get_header("User-agent").startswith("Mozilla/5.0 "))
             self.assertIn("Chrome/", request.get_header("User-agent"))
             self.assertNotIn("NinjaCaptureTool", repr(request.header_items()))
@@ -2686,7 +2686,7 @@ class CaptureTests(NctTestBase):
                 mock.patch.dict(nct.sys.modules, {"mitmproxy": mitmproxy, "mitmproxy.tools": mock.MagicMock(), "mitmproxy.tools.dump": dump}),
                 mock.patch.object(common, "mitmproxy_conf_directory", return_value=confdir),
                 mock.patch.object(capture, "CaptureAddon", return_value=object()),
-                mock.patch.object(nct, "patch_mitmproxy_1223_quic_host_filter", return_value=True),
+                mock.patch.object(nct, "patch_mitmproxy_local_process_metadata", return_value=True),
             ):
                 nct.asyncio.run(nct.run_proxy_worker(session, "local", 0, "global", manifest_path=Path(tmp) / "session_session.json"))
             self.assertEqual(captured["kwargs"]["allow_hosts"], [common.ALLOW_HOSTS_REGEX])
@@ -2696,6 +2696,7 @@ class CaptureTests(NctTestBase):
                 mock.patch.dict(nct.sys.modules, {"mitmproxy": mitmproxy, "mitmproxy.tools": mock.MagicMock(), "mitmproxy.tools.dump": dump}),
                 mock.patch.object(common, "mitmproxy_conf_directory", return_value=confdir),
                 mock.patch.object(capture, "CaptureAddon", return_value=object()),
+                mock.patch.object(nct, "patch_mitmproxy_local_process_metadata", return_value=True),
             ):
                 nct.asyncio.run(nct.run_proxy_worker(session, "local:Launcher.exe", 0, "on", manifest_path=Path(tmp) / "session_session.json"))
             self.assertEqual(captured["kwargs"]["allow_hosts"], [common.ALLOW_HOSTS_REGEX])
@@ -3213,9 +3214,9 @@ class CaptureTests(NctTestBase):
                 f"mitmproxy=={common.MITMPROXY_VERSION}",
                 f"pysteam-client[client]=={common.STEAM_CLIENT_VERSION}",
                 "pefile==2023.2.7",
-                "capstone==5.0.1",
-                "google-crc32c==1.9.0",
-                "pycurl==7.48.0",
+                "capstone==5.0.9",
+                "google-crc32c==1.9.1",
+                "pycurl==7.49.1",
             ],
         )
 

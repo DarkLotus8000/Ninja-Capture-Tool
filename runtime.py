@@ -576,58 +576,121 @@ def _restore_console_title() -> None:
 def console_was_created_by_nct() -> bool:
     return _CONSOLE_CREATED_BY_NCT
 
+class ConsoleQuickEditError(RuntimeError):
+    pass
+
+class _QuickEditGuard:
+    def __init__(self) -> None:
+        self.kernel32 = None
+        self.handle = None
+        self.owned_handle = False
+        self.original_mode: int | None = None
+        self.modified = False
+
+    def _open_input(self) -> None:
+        try:
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.GetStdHandle.argtypes = [wintypes.DWORD]
+            kernel32.GetStdHandle.restype = wintypes.HANDLE
+            kernel32.GetConsoleMode.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+            kernel32.GetConsoleMode.restype = wintypes.BOOL
+            kernel32.SetConsoleMode.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+            kernel32.SetConsoleMode.restype = wintypes.BOOL
+        except (AttributeError, OSError):
+            return
+
+        # CONIN$ works even when stdin was redirected to a file or pipe.
+        try:
+            kernel32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                                             ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+            kernel32.CreateFileW.restype = wintypes.HANDLE
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            kernel32.CloseHandle.restype = wintypes.BOOL
+            handle = kernel32.CreateFileW("CONIN$", 0xC0000000, 3, None, 3, 0, None)
+            if isinstance(handle, int) and handle not in {0, ctypes.c_void_p(-1).value}:
+                self.kernel32, self.handle, self.owned_handle = kernel32, handle, True
+                return
+        except (AttributeError, OSError, ValueError):
+            pass
+
+        try:
+            handle = kernel32.GetStdHandle((-10) & 0xFFFFFFFF)
+            if isinstance(handle, int) and handle not in {0, ctypes.c_void_p(-1).value}:
+                self.kernel32, self.handle = kernel32, handle
+        except (AttributeError, OSError, ValueError):
+            pass
+
+    def disable(self) -> None:
+        if self.handle is None:
+            self._open_input()
+        if self.handle is None:
+            return  # No attached console yet, or redirected/headless execution.
+        mode = wintypes.DWORD()
+        try:
+            if not self.kernel32.GetConsoleMode(self.handle, ctypes.byref(mode)):
+                self.restore()
+                return
+            if self.original_mode is None:
+                self.original_mode = int(mode.value)
+            if mode.value & 0x0040:
+                disabled = (int(mode.value) | 0x0080) & ~0x0040
+                if not self.kernel32.SetConsoleMode(self.handle, disabled):
+                    raise ConsoleQuickEditError("Could not disable console QuickEdit; refusing to start an operation that could be paused.")
+                self.modified = True
+        except (AttributeError, OSError, ValueError) as exc:
+            self.restore()
+            raise ConsoleQuickEditError(f"Could not configure console QuickEdit: {exc}") from exc
+
+    def restore(self) -> None:
+        if self.handle is None:
+            return
+        try:
+            if self.modified and self.original_mode is not None:
+                self.kernel32.SetConsoleMode(self.handle, self.original_mode)
+        except (AttributeError, OSError, ValueError):
+            pass
+        finally:
+            if self.owned_handle:
+                try:
+                    self.kernel32.CloseHandle(self.handle)
+                except (AttributeError, OSError, ValueError):
+                    pass
+            self.handle = None
+            self.original_mode = None
+            self.owned_handle = False
+            self.modified = False
+
+_QUICK_EDIT_GUARD: _QuickEditGuard | None = None
+
+def _disable_console_quick_edit() -> None:
+    if _QUICK_EDIT_GUARD is not None:
+        _QUICK_EDIT_GUARD.disable()
+
 @contextmanager
 def suspend_console_quick_edit():
-    """Temporarily prevent classic QuickEdit selection from pausing startup writes."""
-    if sys.platform != "win32":
+    """Disable QuickEdit for the entire foreground operation, including cleanup."""
+    global _QUICK_EDIT_GUARD
+    if sys.platform != "win32" or os.environ.get("NCT_HEADLESS") == "1" or _QUICK_EDIT_GUARD is not None:
         yield
         return
-
-    kernel32 = None
-    input_handle = None
-    original_mode: int | None = None
+    guard = _QuickEditGuard()
+    _QUICK_EDIT_GUARD = guard
     try:
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        kernel32.GetStdHandle.argtypes = [wintypes.DWORD]
-        kernel32.GetStdHandle.restype = wintypes.HANDLE
-        kernel32.GetConsoleMode.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
-        kernel32.GetConsoleMode.restype = wintypes.BOOL
-        kernel32.SetConsoleMode.argtypes = [wintypes.HANDLE, wintypes.DWORD]
-        kernel32.SetConsoleMode.restype = wintypes.BOOL
-
-        input_handle = kernel32.GetStdHandle((-10) & 0xFFFFFFFF)
-        if input_handle and input_handle != ctypes.c_void_p(-1).value:
-            mode = wintypes.DWORD()
-            if kernel32.GetConsoleMode(input_handle, ctypes.byref(mode)):
-                quick_edit = 0x0040
-                extended_flags = 0x0080
-                suspended_mode = (int(mode.value) | extended_flags) & ~quick_edit
-                if suspended_mode != int(mode.value) and kernel32.SetConsoleMode(input_handle, suspended_mode):
-                    original_mode = int(mode.value)
-    except (AttributeError, OSError, ValueError):
-        kernel32 = None
-        input_handle = None
-        original_mode = None
-
-    try:
+        guard.disable()
         yield
     finally:
-        if kernel32 is not None and input_handle is not None and original_mode is not None:
-            try:
-                kernel32.SetConsoleMode(input_handle, original_mode)
-            except (AttributeError, OSError, ValueError):
-                pass
+        _QUICK_EDIT_GUARD = None
+        guard.restore()
 
 def set_console_title(capture_mode: str | None = None) -> None:
     global _CONSOLE_TITLE_ORIGINAL, _CONSOLE_TITLE_SET
     if sys.platform != "win32":
         return
-    if capture_mode == "local":
-        display_title = f"Local Capture - Ninja Capture Tool (v{common.display_version()})"
-    elif capture_mode == "system-proxy":
-        display_title = f"System Proxy - Ninja Capture Tool (v{common.display_version()})"
-    else:
-        display_title = f"Ninja Capture Tool (v{common.display_version()})"
+    mode_title = {"local": "Local Capture", "system-proxy": "System Proxy",
+                  "launcherless": "Launcherless", "repair": "Patch Completion"}.get(capture_mode)
+    display_title = f"Ninja Capture Tool (v{common.display_version()})"
+    if mode_title:
+        display_title = f"{mode_title} - {display_title}"
     try:
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         kernel32.GetConsoleWindow.restype = ctypes.c_void_p
@@ -655,11 +718,13 @@ def show_console_window() -> None:
     if sys.platform != "win32":
         return
     if not getattr(sys, "frozen", False):
+        _disable_console_quick_edit()
         set_console_title()
         return
     if os.environ.get("NCT_HEADLESS") == "1":
         return
     if restore_redirected_standard_streams():
+        _disable_console_quick_edit()
         set_console_title()
         return
     try:
@@ -676,6 +741,8 @@ def show_console_window() -> None:
                 if not kernel32.AllocConsole():
                     return
                 _CONSOLE_CREATED_BY_NCT = True
+        # The foreground guard may have started before this console existed.
+        _disable_console_quick_edit()
         try:
             sys.stdin = open("CONIN$", "r", encoding="utf-8", errors="replace")
             sys.stdout = open("CONOUT$", "w", encoding="utf-8", errors="replace", buffering=1)

@@ -1999,6 +1999,84 @@ class SessionTests(NctTestBase):
 
         self.assertEqual(calls, [(123, original_mode & ~0x0040), (123, original_mode)])
 
+    def test_quick_edit_guard_handles_redirected_input_and_late_console_attach(self) -> None:
+        current_mode = 0x0047
+        modes = []
+
+        def get_mode(handle, pointer):
+            pointer._obj.value = current_mode
+            return 1
+
+        def set_mode(handle, mode):
+            nonlocal current_mode
+            modes.append((handle, mode))
+            current_mode = mode
+            return 1
+
+        kernel = SimpleNamespace(
+            CreateFileW=mock.Mock(side_effect=[nct.ctypes.c_void_p(-1).value, 123]),
+            CloseHandle=mock.Mock(return_value=1),
+            GetStdHandle=mock.Mock(return_value=0),
+            GetConsoleMode=mock.Mock(side_effect=get_mode),
+            SetConsoleMode=mock.Mock(side_effect=set_mode),
+        )
+        with (mock.patch.object(nct.sys, "platform", "win32"),
+              mock.patch.object(nct.ctypes, "WinDLL", return_value=kernel, create=True),
+              nct_runtime.suspend_console_quick_edit()):
+            self.assertEqual(modes, [])
+            nct_runtime._disable_console_quick_edit()
+            self.assertEqual(modes, [(123, 0x0087)])
+            with nct_runtime.suspend_console_quick_edit():
+                self.assertEqual(current_mode, 0x0087)
+            self.assertEqual(current_mode, 0x0087)
+        self.assertEqual(modes, [(123, 0x0087), (123, 0x0047)])
+        kernel.CloseHandle.assert_called_once_with(123)
+
+    def test_quick_edit_failure_does_not_start_foreground_work(self) -> None:
+        def get_mode(handle, pointer):
+            pointer._obj.value = 0x00E7
+            return 1
+
+        kernel = SimpleNamespace(
+            CreateFileW=mock.Mock(return_value=123),
+            CloseHandle=mock.Mock(return_value=1),
+            GetStdHandle=mock.Mock(return_value=0),
+            GetConsoleMode=mock.Mock(side_effect=get_mode),
+            SetConsoleMode=mock.Mock(return_value=0),
+        )
+        with (mock.patch.object(nct.sys, "platform", "win32"),
+              mock.patch.object(nct.ctypes, "WinDLL", return_value=kernel, create=True),
+              self.assertRaises(nct_runtime.ConsoleQuickEditError)):
+            with nct_runtime.suspend_console_quick_edit():
+                self.fail("Foreground work must not start with QuickEdit enabled.")
+        kernel.CloseHandle.assert_called_once_with(123)
+
+    def test_launcherless_keeps_quick_edit_disabled_through_work(self) -> None:
+        import patch_workflow
+        events = []
+
+        @contextlib.contextmanager
+        def suspend():
+            events.append("disabled")
+            try:
+                yield
+            finally:
+                events.append("restored")
+
+        def run_patch(args):
+            self.assertEqual(events, ["disabled"])
+            return 0
+
+        with (mock.patch.object(nct.sys, "platform", "win32"),
+              mock.patch.object(nct_runtime, "suspend_console_quick_edit", side_effect=suspend),
+              mock.patch.object(nct_runtime, "show_console_window"),
+              mock.patch.object(nct_runtime, "set_console_title") as title,
+              mock.patch.object(nct, "capture_lock", side_effect=contextlib.nullcontext),
+              mock.patch.object(patch_workflow, "run_patch_command", side_effect=run_patch)):
+            self.assertEqual(nct.main(["--launcherless", "--steam-base", "base"]), 0)
+        title.assert_called_once_with("launcherless")
+        self.assertEqual(events, ["disabled", "restored"])
+
     def test_show_console_window_marks_only_allocated_console_as_nct_created(self) -> None:
         with (
             mock.patch.object(nct.sys, "platform", "win32"),
@@ -3286,7 +3364,7 @@ class SessionTests(NctTestBase):
         with self.assertRaises(KeyboardInterrupt):
             handlers[99](99, None)
 
-    def test_main_suspends_quick_edit_from_console_start_through_worker_ready(self) -> None:
+    def test_main_suspends_quick_edit_through_capture_wait_and_cleanup(self) -> None:
         events: list[str] = []
         options = dict(nct_config.DEFAULT_CONFIG, capture_mode="local", output_root=Path("output"), output_path=None)
         config = dict(nct_config.DEFAULT_CONFIG)
@@ -3352,8 +3430,8 @@ class SessionTests(NctTestBase):
         self.assertEqual(
             events,
             [
-                "show-console",
                 "quickedit-enter",
+                "show-console",
                 "clean-duplicates",
                 "set-title",
                 "compatibility",
@@ -3361,9 +3439,9 @@ class SessionTests(NctTestBase):
                 "validate-mitmproxy",
                 "validate-package",
                 "session-start",
-                "quickedit-exit",
                 "session-wait",
                 "cleanup",
+                "quickedit-exit",
             ],
         )
 

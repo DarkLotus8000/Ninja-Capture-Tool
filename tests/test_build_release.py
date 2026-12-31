@@ -476,7 +476,7 @@ class BuildReleaseTests(NctTestBase):
                 distribution = dist / "NinjaCaptureTool"
                 runtime = distribution / common.FROZEN_RUNTIME_DIR_NAME
                 runtime.mkdir(parents=True)
-                (runtime / "python314.dll").write_bytes(b"runtime")
+                (runtime / "python315.dll").write_bytes(b"runtime")
                 executable = distribution / "NinjaCaptureTool.exe"
                 executable.write_bytes(b"exe")
                 return executable
@@ -597,7 +597,7 @@ class BuildReleaseTests(NctTestBase):
             prefix = f"NinjaCaptureTool-v{common.VERSION}"
             with zipfile.ZipFile(archive, "w") as output:
                 output.writestr(f"{prefix}/NinjaCaptureTool.exe", b"exe")
-                output.writestr(f"{prefix}/{common.FROZEN_RUNTIME_DIR_NAME}/python314.dll", b"runtime")
+                output.writestr(f"{prefix}/{common.FROZEN_RUNTIME_DIR_NAME}/python315.dll", b"runtime")
             seen: list[Path] = []
 
             def remember(executable: Path) -> None:
@@ -628,7 +628,7 @@ class BuildReleaseTests(NctTestBase):
                 distribution = dist / "NinjaCaptureTool"
                 runtime = distribution / common.FROZEN_RUNTIME_DIR_NAME
                 runtime.mkdir(parents=True)
-                (runtime / "python314.dll").write_bytes(b"runtime")
+                (runtime / "python315.dll").write_bytes(b"runtime")
                 executable = distribution / "NinjaCaptureTool.exe"
                 executable.write_bytes(b"exe")
                 return executable
@@ -784,7 +784,7 @@ class BuildReleaseTests(NctTestBase):
         }
         versioned_expected = {
             ("gevent-eventemitter", "2.1"): build_release.LICENSES_DIR / "gevent_eventemitter_LICENSE.txt",
-            ("mitmproxy-rs", "0.12.11"): build_release.LICENSES_DIR / "mitmproxy_rs_LICENSE.txt",
+            ("mitmproxy-rs", "0.12.16"): build_release.LICENSES_DIR / "mitmproxy_rs_LICENSE.txt",
             ("publicsuffix2", "2.20191221"): build_release.LICENSES_DIR / "publicsuffix2_LICENSE.txt",
         }
         self.assertEqual(build_release.FALLBACK_LICENSE_FILES, expected)
@@ -812,7 +812,7 @@ class BuildReleaseTests(NctTestBase):
 
             distribution = mock.Mock()
             distribution.metadata = {"Name": "mitmproxy_rs"}
-            distribution.version = "0.12.11"
+            distribution.version = "0.12.16"
             distribution.files = []
 
             with (
@@ -824,10 +824,10 @@ class BuildReleaseTests(NctTestBase):
             licenses = stage / "data" / "licenses"
             python_copy = licenses / f"Python-{os.sys.version_info.major}.{os.sys.version_info.minor}.{os.sys.version_info.micro}-LICENSE.txt"
             self.assertEqual(python_copy.read_text(encoding="utf-8"), "python license")
-            fallback_copy = licenses / "mitmproxy-rs-0.12.11-mitmproxy_rs_LICENSE.txt"
+            fallback_copy = licenses / "mitmproxy-rs-0.12.16-mitmproxy_rs_LICENSE.txt"
             self.assertEqual(
                 fallback_copy.read_bytes(),
-                build_release.VERSIONED_FALLBACK_LICENSE_FILES[("mitmproxy-rs", "0.12.11")].read_bytes(),
+                build_release.VERSIONED_FALLBACK_LICENSE_FILES[("mitmproxy-rs", "0.12.16")].read_bytes(),
             )
             self.assertFalse(any(path.is_dir() for path in licenses.iterdir()))
             self.assertTrue(all(path.suffix.casefold() == ".txt" for path in licenses.iterdir()))
@@ -929,7 +929,7 @@ class BuildReleaseTests(NctTestBase):
             stage = update.extract_release_archive(archive, root / "stage", "1.2.0")
             self.assertEqual((stage / "NinjaCaptureTool.exe").read_bytes(), b"main")
             self.assertEqual(
-                (stage / common.FROZEN_RUNTIME_DIR_NAME / "python314.dll").read_bytes(),
+                (stage / common.FROZEN_RUNTIME_DIR_NAME / "python315.dll").read_bytes(),
                 b"runtime",
             )
             self.assertTrue((stage / "data" / "licenses" / "test-LICENSE.txt").is_file())
@@ -1048,7 +1048,7 @@ class BuildReleaseTests(NctTestBase):
             stage = Path(tmp) / "stage"
             (stage / "data" / "licenses").mkdir(parents=True)
             (stage / common.FROZEN_RUNTIME_DIR_NAME).mkdir()
-            (stage / common.FROZEN_RUNTIME_DIR_NAME / "python314.dll").write_bytes(b"runtime")
+            (stage / common.FROZEN_RUNTIME_DIR_NAME / "python315.dll").write_bytes(b"runtime")
             (stage / "NinjaCaptureTool.exe").write_bytes(b"exe")
             (stage / "config.json").write_text(json.dumps(nct_config.DEFAULT_CONFIG), encoding="utf-8")
             (stage / "README.txt").write_text("readme", encoding="utf-8")

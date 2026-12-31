@@ -17,9 +17,10 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
+import common
 import cache as repair
 
-# Python 3.14 re-checks console color capability for unittest's final summary.
+# Python re-checks console color capability for unittest's final summary.
 # Enable Windows VT processing up front so capturing repair progress does not
 # accidentally turn otherwise-green unittest status output white.
 if sys.platform == "win32":
@@ -404,7 +405,6 @@ class SeededPackagesTests(unittest.TestCase):
         with self.assertRaises(repair.UnsupportedPackagesVersionError):
             repair._read_packages_parent_index(data)
 
-
     def test_shared_parent_strings_preserve_paths_and_validation(self):
         def field(value):
             return struct.pack("<I", len(value)) + value
@@ -430,7 +430,6 @@ class SeededPackagesTests(unittest.TestCase):
         data, _ = self.fixture()
         with self.assertRaises(repair.RepairError):
             repair._locate_packages_seeded(data[:-1])
-
 
     def test_extract_packages_ignores_non_root_namespaces(self):
         data, _ = self.fixture()
@@ -1699,7 +1698,7 @@ class HCacheCompletionTests(unittest.TestCase):
         text = output.getvalue()
         self.assertEqual(result, 1)
         self.assertIn("target B.Cache manifest coverage is unverified", text)
-        self.assertNotIn("Repair completed successfully.", text)
+        self.assertNotIn("Completion finished successfully.", text)
 
     def test_run_reuses_verified_launcherless_metadata(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -2145,7 +2144,6 @@ class ShccOodleTests(unittest.TestCase):
         self.assertEqual(actual_digest, digest)
         repair.validate_shcc(data, repair.b64m_encode(digest), object())
 
-
     def test_mapped_compressed_chunk_releases_view_on_success_and_failure(self):
         digest = bytes(range(16))
         block = b"\x8Ctest"
@@ -2470,10 +2468,6 @@ class FilesystemDiagnosticTests(unittest.TestCase):
                 self.assertEqual(path.read_bytes(), b"long")
             finally:
                 repair.shutil.rmtree(root / ("a" * 60), ignore_errors=True)
-
-
-
-
 
     def test_activity_progress_skips_throttled_formatting(self):
         with patch.object(repair.sys, "stdout", FakeTTY()):
@@ -2848,13 +2842,6 @@ class DownloadPlanningTests(unittest.TestCase):
                 base_type_hints={}, base_group_type_hints={}, openwf_hints={}, workers=2,
             )
         self.assertEqual(actual, (assets, 10))
-
-
-
-
-
-
-
 
     def test_large_worker_limit_does_not_create_more_threads_than_assets(self) -> None:
         assets = [
@@ -3524,7 +3511,7 @@ class DownloadPlanningTests(unittest.TestCase):
 
         self.assertEqual(len(results), 4)
         self.assertEqual(completion_order[0], 2)
-        rows = [line for line in output.getvalue().splitlines() if line.startswith("[200]")]
+        rows = [line for line in output.getvalue().splitlines() if line.startswith("[Downloaded] 200 | ")]
         self.assertEqual(len(rows), 4)
         for number, row in enumerate(rows, 1):
             self.assertIn(f"AshPower{number}_s.bk2", row)
@@ -3558,7 +3545,6 @@ class DownloadPlanningTests(unittest.TestCase):
                 with self.assertRaisesRegex(repair.RepairError, "fingerprint differs"):
                     repair.run(patch_root, base_root, expected_base_fingerprint="0" * 64)
                 resolve.assert_not_called()
-
 
     def test_worker_disk_wait_is_coordinated_and_resumable(self) -> None:
         from collections import namedtuple
@@ -3695,7 +3681,7 @@ class DownloadPlanningTests(unittest.TestCase):
         with patch.object(repair.os, "name", "nt"), \
                 patch.dict(sys.modules, {"msvcrt": msvcrt}), \
                 patch.object(repair.ctypes, "WinDLL", return_value=kernel32, create=True), \
-                patch.object(repair, "_COLOR_SUPPORT", {}), patch.dict(repair.os.environ):
+                patch.object(common, "_COLOR_SUPPORT_CACHE", {}), patch.dict(repair.os.environ):
             repair.os.environ.pop("NO_COLOR", None)
             repair.print_warning("sample", prefix="[H.Cache]", file=stream)
             repair.print_warning("another", file=stream)
@@ -3704,8 +3690,8 @@ class DownloadPlanningTests(unittest.TestCase):
             handle, mode = kernel32.SetConsoleMode.call_args.args
             self.assertEqual(handle.value, 0x123456789)
             self.assertEqual(mode, 5)
-            self.assertEqual(stream.getvalue(), "[H.Cache] \x1b[93mWARNING:\x1b[0m sample\n"
-                                                "\x1b[93mWARNING:\x1b[0m another\n")
+            self.assertEqual(stream.getvalue(), "[H.Cache] \x1b[33mWARNING:\x1b[0m sample\n"
+                                                "\x1b[33mWARNING:\x1b[0m another\n")
 
     def test_warning_remains_plain_when_redirected_or_color_disabled(self):
         stream = io.StringIO()
@@ -3718,13 +3704,27 @@ class DownloadPlanningTests(unittest.TestCase):
 
     def test_redirected_output_not_colored_from_stale_stream_cache(self) -> None:
         buffer = io.StringIO()
-        repair._COLOR_SUPPORT[id(buffer)] = True
-        try:
-            self.assertEqual(repair._enable_console_colors(buffer), False)
+        with patch.object(common, "_COLOR_SUPPORT_CACHE", {(id(buffer), 42): True}):
+            self.assertFalse(repair._enable_console_colors(buffer))
             with redirect_stdout(buffer):
-                self.assertEqual(repair.http_status_label(200), "[200]")
-        finally:
-            repair._COLOR_SUPPORT.pop(id(buffer), None)
+                repair._print(repair._object_result_message("downloaded", "0/test", None, 200))
+        self.assertEqual(buffer.getvalue(), "[Downloaded] 200 | /0/test | CDN\n")
+
+    def test_modified_base64_matches_reference(self):
+        for size in range(257):
+            data = bytes(range(256))[:size]
+            self.assertEqual(repair.b64m_encode(data), base64.b64encode(data).decode("ascii").rstrip("=").replace("/", "-"))
+
+    def test_progress_fit_and_clear_before_log(self):
+        stream = io.StringIO()
+        with patch.object(stream, "isatty", return_value=True), redirect_stdout(stream), \
+                patch.object(repair.shutil, "get_terminal_size", return_value=repair.os.terminal_size((12, 24))):
+            progress = repair.TransientLine()
+            self.assertTrue(progress.render("日本語 progress", "日本語 progress", force=True))
+            self.assertLessEqual(common.console_text_width(stream.getvalue().strip()), 11)
+            repair._print("[Copied] OK | /0/test")
+            self.assertFalse(progress._visible)
+        self.assertTrue(stream.getvalue().endswith("[Copied] OK | /0/test\n"))
 
 if __name__ == "__main__":
     unittest.main()

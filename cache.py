@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-# Runtime cache and patch engine ported from Warframe-Patch-Repair (e571893).
 # Older target builds may reference CDN assets that are no longer available and return 404.
 from __future__ import annotations
 
-import base64
+import binascii
 import bisect
 import copy
 import ctypes
@@ -41,157 +40,72 @@ except (ImportError, OSError):
     _pycurl = None
 
 CDN_BASE = "https://content.warframe.com/"
-H_CACHE_ORIGIN_BASE = "https://origin.warframe.com/origin/00000000/0/"
 H_CACHE_SENTINEL_HASH = "---------------------w"
 HTTP_TIMEOUT = 30
 HTTP_ATTEMPTS = 3
-HTTP_MAX_REDIRECTS = 5
 H_CACHE_MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 _HTTP_STATUS_LINE_RE = re.compile(br"^HTTP/\S+\s+(\d{3})(?:\s|$)")
-USER_AGENT = (
+CDN_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
-    "Chrome/151.0.0.0 Safari/537.36"
+    "Chrome/159.0.0.0 Safari/537.36"
 )
 
 # The full release archive bundles the exact Oodle runtime used by Patch Repair. Keep its pinned identity so a damaged or replaced
 # DLL fails explicitly instead of producing misleading decompression errors.
-OODLE_DLL_NAME = "oo2core_9.dll"
 OODLE_X64_SHA256 = "19452ae1abae65e1305d3818354d4fae7b1200294322f0d9c6d5ddeb7bd9f978"
 OODLE_X64_SIZE = 582656
 SUPPORTED_MANIFEST_VERSION = 14
 MANIFEST_INFO_SIZE_MASK = 0x1FFFFFFF
-DOWNLOAD_SPEED_WINDOW_SECONDS = 8.0
-DOWNLOAD_ETA_MIN_SAMPLE_SECONDS = 1.0
-from common import TOOL_DIR, display_path_text, is_windows_reserved_device_name, validate_windows_path_component
+from common import (
+    ANSI_CYAN, TOOL_DIR, color_console_token as _color, console_supports_color as _enable_console_colors,
+    console_text_width, display_path_text, fit_console_text, format_bytes as _format_bytes,
+    format_duration as _format_duration, is_windows_reserved_device_name, print_console,
+    resolve_io_path, style_console_text, transfer_fields, validate_windows_path_component,
+)
 
 DEFAULT_TYPE_CACHE = TOOL_DIR / "TypeCache"
 MAX_DOWNLOAD_WORKERS = 1024
 
 def _default_worker_count() -> int:
-    return min(MAX_DOWNLOAD_WORKERS, os.cpu_count() or 1)
+    return min(MAX_DOWNLOAD_WORKERS, getattr(os, "process_cpu_count", os.cpu_count)() or 1)
 
 DEFAULT_DOWNLOAD_WORKERS = _default_worker_count()
 VERIFY_PROGRESS_MIN_BYTES = 16 * 1024 * 1024
-DISK_LOW_WARNING_BYTES = 1 * 1024 * 1024 * 1024
 DISK_SAFETY_HEADROOM_BYTES = 64 * 1024 * 1024
 DISK_WAIT_INTERVAL_SECONDS = 0.5
-_WINDOWS_MAX_COMPONENT_UTF16 = 255
-_WINDOWS_MAX_PATH_UTF16 = 32760
 _LOW_DISK_WARNED: set[str] = set()
 _CURL_LOCAL = threading.local()
 _WORKER_CONTEXT = threading.local()
 _DISK_WARN_LOCK = threading.Lock()
 
-ANSI_GREEN = "\x1b[92m"
-ANSI_YELLOW = "\x1b[93m"
-ANSI_RED = "\x1b[91m"
-ANSI_CYAN = "\x1b[36m"
-ANSI_RESET = "\x1b[0m"
-ENABLE_PROCESSED_OUTPUT = 0x0001
-ENABLE_VIRTUAL_TERMINAL_PROCESSING = 0x0004
-_COLOR_SUPPORT: dict[int, bool] = {}
 _CONSOLE_LOCK = threading.RLock()
+_ACTIVE_TRANSIENT: TransientLine | None = None
 
 ManifestAssetKey = tuple[str, str, str]
 ManifestRepairResult = tuple[str, str | None, str | None, int | None]
-
-def _enable_console_colors(stream) -> bool:
-    # Check the live stream first: short-lived redirected StringIO streams can
-    # reuse an id previously cached for a TTY (notably during unit tests).
-    if not getattr(stream, "isatty", lambda: False)() or os.environ.get("NO_COLOR") is not None:
-        return False
-    key = id(stream)
-    cached = _COLOR_SUPPORT.get(key)
-    if cached is not None:
-        return cached
-    if os.name != "nt":
-        _COLOR_SUPPORT[key] = True
-        return True
-
-    try:
-        import msvcrt
-
-        handle = ctypes.c_void_p(msvcrt.get_osfhandle(stream.fileno()))
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        mode = ctypes.c_uint32()
-        flags = ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING
-        if not kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
-            supported = False
-        elif mode.value & flags == flags:
-            supported = True
-        else:
-            supported = bool(kernel32.SetConsoleMode(handle, mode.value | flags))
-    except (AttributeError, OSError, ValueError):
-        supported = False
-
-    _COLOR_SUPPORT[key] = supported
-    return supported
-
-def _color(text: str, ansi: str, stream) -> str:
-    if not _enable_console_colors(stream):
-        return text
-    return f"{ansi}{text}{ANSI_RESET}"
 
 def _single_line_console_text(value: object) -> str:
     """Keep externally supplied error/status text on one console row."""
     return re.sub(r"[\x00-\x1F\x7F]+", " ", display_path_text(value)).strip()
 
+def _print(message: object = "", *, file=None, flush: bool = False) -> None:
+    with _CONSOLE_LOCK:
+        # Worker warnings can arrive during an unrelated scanning/progress
+        # operation. Clear its frame before writing a permanent console line.
+        if _ACTIVE_TRANSIENT is not None:
+            _ACTIVE_TRANSIENT.finish()
+        print_console(message, file=file, flush=flush, status_tokens=True)
+
 def print_error(message: str, *, file=None) -> None:
-    stream = file or sys.stderr
-    message = _single_line_console_text(message)
-    print(f"{_color('ERROR:', ANSI_RED, stream)} {message}", file=stream)
+    _print(f"ERROR: {_single_line_console_text(message)}", file=sys.stderr if file is None else file)
 
 def print_warning(message: str, *, prefix: str | None = None, file=None) -> None:
-    stream = file or sys.stdout
-    message = _single_line_console_text(message)
-    warning = _color("WARNING:", ANSI_YELLOW, stream)
-    with _CONSOLE_LOCK:
-        if prefix:
-            print(f"{prefix} {warning} {message}", file=stream)
-        else:
-            print(f"{warning} {message}", file=stream)
+    label = f"{prefix} " if prefix else ""
+    _print(f"{label}WARNING: {_single_line_console_text(message)}", file=file)
 
 def print_retry(attempt: int, message: str, display_name: str) -> None:
-    token = _color("[Retry]", ANSI_YELLOW, sys.stdout)
-    message = _single_line_console_text(message)
-    display_name = _single_line_console_text(display_name)
-    with _CONSOLE_LOCK:
-        print(f"{token} {attempt}/{HTTP_ATTEMPTS} | {message} | {display_name}")
-
-def _http_status_color(status: int) -> str | None:
-    if 200 <= status < 300 and status != 206:
-        return ANSI_GREEN
-    if status == 206 or 300 <= status < 400:
-        return ANSI_YELLOW
-    if 400 <= status < 600:
-        return ANSI_RED
-    return None
-
-def http_status_label(status: int) -> str:
-    color = _http_status_color(status)
-    token = str(status) if color is None else _color(str(status), color, sys.stdout)
-    return f"[{token}]"
-
-def _format_bytes(value: int) -> str:
-    size = float(max(0, value))
-    units = ("B", "KiB", "MiB", "GiB", "TiB", "PiB")
-    for unit in units:
-        if size < 1024.0 or unit == units[-1]:
-            if unit == "B":
-                return f"{int(size)} {unit}"
-            return f"{size:.1f} {unit}"
-        size /= 1024.0
-
-def _format_duration(seconds: float) -> str:
-    total = max(0, int(seconds + 0.5))
-    hours, remainder = divmod(total, 3600)
-    minutes, secs = divmod(remainder, 60)
-    if hours:
-        return f"{hours}h {minutes:02d}m"
-    if minutes:
-        return f"{minutes}m {secs:02d}s"
-    return f"{secs}s"
+    _print(f"[Retry] {attempt}/{HTTP_ATTEMPTS} | {_single_line_console_text(display_name)} | {_single_line_console_text(message)}")
 
 def _plural(count: int, singular: str, plural: str | None = None) -> str:
     return singular if count == 1 else (plural or f"{singular}s")
@@ -236,13 +150,13 @@ def _validate_windows_output_path(path: Path, *, label: str = "Output path") -> 
     for part in path.parts:
         if part in {path.anchor, "\\"} or (len(part) == 3 and part[1:] == ":\\"):
             continue
-        if _utf16_units(part) > _WINDOWS_MAX_COMPONENT_UTF16:
+        if _utf16_units(part) > 255:
             raise RepairError(
                 f"{label} component exceeds the Windows 255 UTF-16-unit limit: {part!r}"
             )
 
     absolute = _io_path(path)
-    if _utf16_units(str(absolute)) > _WINDOWS_MAX_PATH_UTF16:
+    if _utf16_units(str(absolute)) > 32760:
         raise RepairError(
             f"{label} exceeds the Windows path-length limit and cannot be used: {path}"
         )
@@ -298,16 +212,16 @@ def _worker_message(message: str, *, warning: bool = False) -> None:
             print_warning(message)
         else:
             with _CONSOLE_LOCK:
-                print(message, flush=True)
+                _print(message, flush=True)
         return
     with progress.message_scope():
         if warning:
             print_warning(message)
         else:
-            print(message, flush=True)
+            _print(message, flush=True)
 
 def _warn_low_disk_space(path: Path, free: int) -> None:
-    if free > DISK_LOW_WARNING_BYTES:
+    if free > 1024 * 1024 * 1024:
         return
     key = _disk_volume_key(path)
     with _DISK_WARN_LOCK:
@@ -339,7 +253,7 @@ def _report_download_space(path: Path, size: int) -> None:
     except OSError as exc:
         print_warning(f"Could not check planned download space: {exc}", prefix="[Disk]")
         return
-    print(f"[Disk] Free: {_format_bytes(free)} | Planned CDN data: {_format_bytes(size)}")
+    _print(f"[Disk] Free: {_format_bytes(free)} | Planned CDN data: {_format_bytes(size)}")
     if free < size + DISK_SAFETY_HEADROOM_BYTES:
         print_warning(
             "Planned downloads may exceed available space. Replacements can reclaim "
@@ -470,34 +384,38 @@ class TransientLine:
         # Callers keep their frame below the terminal width. Padding is appended
         # in the same write so shorter updates cannot leave stale characters and
         # no empty frame is displayed between updates.
-        visible_width = len(plain_text)
+        global _ACTIVE_TRANSIENT
         columns = max(1, shutil.get_terminal_size((120, 24)).columns)
-        max_padding = max(0, columns - 1 - visible_width)
-        padding = " " * min(
-            max(0, self._previous_width - visible_width),
-            max_padding,
-        )
-        # After erasing a stale tail, move the visible console cursor back to
-        # the end of the current frame instead of leaving it at the end of the
-        # invisible padding. Backspace works in the classic Windows console too,
-        # so this does not require VT cursor-positioning support.
-        cursor_back = "\b" * len(padding)
-        sys.stdout.write("\r" + styled_text + padding + cursor_back)
-        sys.stdout.flush()
-        self._previous_width = visible_width
-        self._visible = True
+        max_width = max(0, columns - 1)
+        if console_text_width(plain_text) > max_width:
+            plain_text = fit_console_text(plain_text, max_width)
+            styled_text = style_console_text(plain_text, sys.stdout, status_tokens=True)
+        visible_width = console_text_width(plain_text)
+        with _CONSOLE_LOCK:
+            if _ACTIVE_TRANSIENT is not None and _ACTIVE_TRANSIENT is not self:
+                _ACTIVE_TRANSIENT.finish()
+            padding = " " * min(max(0, self._previous_width - visible_width), max(0, max_width - visible_width))
+            sys.stdout.write("\r" + styled_text + padding + "\b" * len(padding))
+            sys.stdout.flush()
+            self._previous_width = visible_width
+            self._visible = True
+            _ACTIVE_TRANSIENT = self
         return True
 
     def finish(self, *, defer_flush: bool = False) -> None:
-        if not self.interactive or not self._visible:
-            return
-        columns = max(1, shutil.get_terminal_size((120, 24)).columns)
-        clear_width = min(self._previous_width, max(0, columns - 1))
-        sys.stdout.write("\r" + (" " * clear_width) + "\r")
-        if not defer_flush:
-            sys.stdout.flush()
-        self._visible = False
-        self._previous_width = 0
+        global _ACTIVE_TRANSIENT
+        with _CONSOLE_LOCK:
+            if not self.interactive or not self._visible:
+                return
+            columns = max(1, shutil.get_terminal_size((120, 24)).columns)
+            clear_width = min(self._previous_width, max(0, columns - 1))
+            sys.stdout.write("\r" + (" " * clear_width) + "\r")
+            if not defer_flush:
+                sys.stdout.flush()
+            self._visible = False
+            self._previous_width = 0
+            if _ACTIVE_TRANSIENT is self:
+                _ACTIVE_TRANSIENT = None
 
 class ActivityProgress:
     def __init__(
@@ -686,13 +604,13 @@ class OverallDownloadProgress:
             self.samples.append((now, self.wire_bytes))
         while (
             len(self.samples) > 1
-            and now - self.samples[0][0] > DOWNLOAD_SPEED_WINDOW_SECONDS
+            and now - self.samples[0][0] > 8.0
         ):
             self.samples.popleft()
         if len(self.samples) < 2:
             return 0.0
         elapsed = self.samples[-1][0] - self.samples[0][0]
-        if elapsed < DOWNLOAD_ETA_MIN_SAMPLE_SECONDS:
+        if elapsed < 1.0:
             return 0.0
         return (self.samples[-1][1] - self.samples[0][1]) / elapsed
 
@@ -954,7 +872,7 @@ def _load_optional_type_dependencies():
         raise RepairError(
             "Warframe.x64.exe type extraction requires pefile and capstone. "
             "Install the bundled requirements.txt with: "
-            "py -3.14 -m pip install -r requirements.txt"
+            "py -3.15 -m pip install -r requirements.txt"
         ) from exc
     return pefile, capstone, x86
 
@@ -1539,7 +1457,7 @@ def _type_cache_key(exe_path: Path) -> str:
     digest.update(b"WFPR EXE type tables v2\0")
     if getattr(sys, "frozen", False):
         # Fingerprint of the ported extractor; refreshed when the extractor changes.
-        digest.update(bytes.fromhex("f0a552b5e9cdbf55f7020cabd3487c49a53835b9ffb449d528ccdb7fe4bcf3dc"))
+        digest.update(bytes.fromhex("4c953077e8d46ad09d85da3ceaae692db3c2cd990f702355f94aaa13af010fda"))
     else:
         source = Path(__file__).read_bytes()
         _, start, rest = source.partition(b"\n# EXE type extraction cache scope\n")
@@ -2005,17 +1923,17 @@ def build_type_resolver(
 
     exe_path = find_warframe_exe(target_root)
     if current_tables is not None:
-        print("[Types] Reusing verified launcherless EXE mappings.")
+        _print("[Types] Reusing verified launcherless EXE mappings.")
     elif exe_path is not None:
         try:
-            print(f"[Types] Loading current-build cache type mappings for: {_display_path(exe_path)}")
+            _print(f"[Types] Loading current-build cache type mappings for: {_display_path(exe_path)}")
             if type_cache is None:
                 current_tables = extract_type_tables_from_exe(exe_path, workers=workers)
             else:
                 current_tables, hit = cached_exe_type_tables(exe_path, type_cache, workers=workers)
                 if hit:
-                    print("[Types] Reused matching executable type tables from cache.")
-            print(
+                    _print("[Types] Reused matching executable type tables from cache.")
+            _print(
                 f"[Types] Current EXE mappings: {len(current_tables.extension_rows)} "
                 f"filename {_plural(len(current_tables.extension_rows), 'rule')}, "
                 f"{len(current_tables.native_types)} native cached "
@@ -2037,7 +1955,7 @@ def build_type_resolver(
         packages,
         current_tables,
     )
-    print(
+    _print(
         f"[Types] Patch-local evidence: {patch_evidence.observations} observed "
         f"{_plural(patch_evidence.observations, 'object')}, "
         f"{len(patch_evidence.exact_types)} exact path "
@@ -2050,11 +1968,11 @@ def build_type_resolver(
 
     if current_tables is None:
         if patch_types_only:
-            print(
+            _print(
                 "[Types] Current EXE mappings are unavailable; patch-local evidence remains available."
             )
         else:
-            print(
+            _print(
                 "[Types] Current EXE mappings are unavailable; patch-local evidence and "
                 "base Cache.Windows type hints remain available."
             )
@@ -2062,7 +1980,10 @@ def build_type_resolver(
     return TypeResolver(current_tables, packages, patch_evidence)
 
 def b64m_encode(data: bytes) -> str:
-    return base64.b64encode(data).decode("ascii").rstrip("=").replace("/", "-")
+    if sys.version_info >= (3, 15):
+        return binascii.b2a_base64(data, newline=False, padded=False,
+                                 alphabet=b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+-").decode("ascii")
+    return binascii.b2a_base64(data, newline=False).rstrip(b"=").replace(b"/", b"-").decode("ascii")
 
 def cache_name(
     path: str, type_id: int, b64m_hash: str, namespace: str
@@ -2130,12 +2051,12 @@ def h_cache_manifest_type(path: str) -> str | None:
 
 def local_path(root: Path, name: str) -> Path:
     path = root.joinpath(*_cdn_path_parts(name))
-    if not _io_path(path).resolve().is_relative_to(_io_path(root).resolve()):
+    if not resolve_io_path(path).is_relative_to(resolve_io_path(root)):
         raise RepairError(f"CDN path escapes the content root: {name}")
     return _validate_windows_output_path(path, label="Output asset path")
 
 def bundled_oodle_path() -> Path:
-    return _io_path(_io_path(Path(__file__)).resolve()).parent / "tools" / OODLE_DLL_NAME
+    return _io_path(_io_path(Path(__file__)).resolve()).parent / "tools" / "oo2core_9.dll"
 
 class Oodle:
     def __init__(self, *, parallel: bool = False):
@@ -2718,7 +2639,7 @@ def _h_cache_filename(manifest_type: int) -> str:
 
 def _h_cache_origin_url(manifest_type: int) -> str:
     filename = urllib.parse.quote(_h_cache_filename(manifest_type), safe="!_-.,~")
-    return H_CACHE_ORIGIN_BASE + filename
+    return "https://origin.warframe.com/origin/00000000/0/" + filename
 
 def _decode_h_cache_object(
     data: bytes | bytearray,
@@ -2746,7 +2667,7 @@ def _download_official_h_cache(
 ) -> tuple[bytes | bytearray | None, HCacheIndex | None, str | None, int | None]:
     filename = _h_cache_filename(manifest_type)
     url = _h_cache_origin_url(manifest_type)
-    print(f"[H.Cache] Downloading: {url}")
+    _print(f"[H.Cache] Downloading: {url}")
     last_error: str | None = None
     last_status: int | None = None
 
@@ -2856,7 +2777,7 @@ def _matching_h_cache_index(
             )
         else:
             if not manifests:
-                print(
+                _print(
                     f"[H.Cache] Captured {filename} accepted as the target meta-manifest; "
                     "no B.Cache manifests were captured for overlap comparison."
                 )
@@ -2864,7 +2785,7 @@ def _matching_h_cache_index(
 
             matches, reason, matched = _h_cache_matches_captured(index, manifests)
             if matches:
-                print(
+                _print(
                     f"[H.Cache] Captured {filename} matches {matched}/{len(manifests)} "
                     "B.Cache manifests."
                 )
@@ -2902,7 +2823,7 @@ def _matching_h_cache_index(
     except (OSError, RepairError) as exc:
         raise RepairError(f"Could not save verified {filename}: {exc}") from exc
 
-    print(
+    _print(
         f"[H.Cache] Official metadata matches {matched}/{len(manifests)} captured "
         "B.Cache manifests."
     )
@@ -2936,8 +2857,8 @@ def complete_target_manifests_from_h_cache(
 
     main_hash = index.entries.get("/B.Cache.Windows.bin")
     if main_hash is not None:
-        print(f"[H.Cache] Cache manifest hash: {b64m_encode(main_hash)}")
-    print(
+        _print(f"[H.Cache] Cache manifest hash: {b64m_encode(main_hash)}")
+    _print(
         f"[H.Cache] B.Cache coverage: {len(manifests)}/{len(expected_families)} present"
         + (f" | recovering {len(missing)} missing" if missing else " | complete")
     )
@@ -2956,11 +2877,7 @@ def complete_target_manifests_from_h_cache(
         for name, (status, detail, http_status) in results:
             if status in {"present", "downloaded", "repaired"}:
                 if status != "present":
-                    action = "Repaired" if status == "repaired" else "Downloaded"
-                    _worker_message(
-                        f"{http_status_label(http_status or 200)} [H.Cache {action}] {name} | "
-                        f"{_single_line_console_text(detail or 'DE CDN')}"
-                    )
+                    _worker_message(_object_result_message(status, name, detail, http_status, source="H.Cache"))
                 continue
             raise RepairError(
                 f"Could not recover target manifest {name}: "
@@ -2994,9 +2911,9 @@ def complete_target_manifests_from_h_cache(
 
     state = "verified-recovered" if missing else "verified-complete"
     if missing:
-        print(f"[H.Cache] Manifest coverage: verified + recovered ({len(missing)} missing restored).")
+        _print(f"[H.Cache] Manifest coverage: verified + recovered ({len(missing)} missing restored).")
     else:
-        print("[H.Cache] Manifest coverage: verified + complete.")
+        _print("[H.Cache] Manifest coverage: verified + complete.")
     return ManifestCoverageResult(manifests=completed, state=state, recovered=len(missing))
 
 def manifest_files(content_root: Path) -> list[tuple[Path, re.Match[str]]]:
@@ -3084,7 +3001,7 @@ def _require_pycurl():
     if _pycurl is None:
         raise RepairError(
             "PyCURL/libcurl is required for network downloads. Install the bundled "
-            "requirements first: py -3.14 -m pip install -r requirements.txt"
+            "requirements first: py -3.15 -m pip install -r requirements.txt"
         )
     return _pycurl
 
@@ -3183,10 +3100,10 @@ def _curl_download_bytes(
     try:
         curl.setopt(pycurl.URL, url)
         curl.setopt(pycurl.HTTPGET, 1)
-        curl.setopt(pycurl.USERAGENT, USER_AGENT)
+        curl.setopt(pycurl.USERAGENT, CDN_USER_AGENT)
         curl.setopt(pycurl.HTTPHEADER, ["Accept: */*"])
         curl.setopt(pycurl.FOLLOWLOCATION, 1)
-        curl.setopt(pycurl.MAXREDIRS, HTTP_MAX_REDIRECTS)
+        curl.setopt(pycurl.MAXREDIRS, 5)
         curl.setopt(pycurl.CONNECTTIMEOUT, HTTP_TIMEOUT)
         curl.setopt(pycurl.LOW_SPEED_LIMIT, 1)
         curl.setopt(pycurl.LOW_SPEED_TIME, HTTP_TIMEOUT)
@@ -3899,7 +3816,6 @@ def base_toc_fingerprint(cache_dir: Path) -> str:
 
 # CommonHeader normally fits in a small prefix of the installed H payload.
 _BASE_HEADER_PREFIX_BYTES = 4096
-_BASE_HEADER_PREFIX_MIN_BYTES = 64 * 1024
 
 def _decode_base_header(entry: CacheEntry, raw: bytes, oodle: Oodle) -> bytes:
     # The reader may return a validated metadata prefix for uncompressed H entries.
@@ -4052,7 +3968,7 @@ class BaseHeaderCache:
                 raise RepairError(reason) from exc
         assert self._stream is not None
         try:
-            if entry.compressed_len == entry.length and entry.length >= _BASE_HEADER_PREFIX_MIN_BYTES:
+            if entry.compressed_len == entry.length and entry.length >= 64 * 1024:
                 prefix = _read_cache_entry_from_stream(
                     entry, self._stream, self._stream_size, max_bytes=_BASE_HEADER_PREFIX_BYTES
                 )
@@ -4198,10 +4114,10 @@ class BaseHeaderCache:
             prefix="[Base]",
         )
         for (cache_name, reason), count in self.read_errors.most_common(limit):
-            print(f"[Base]   {count}x {cache_name} | {reason}")
+            _print(f"[Base]   {count}x {cache_name} | {reason}")
         remaining = len(self.read_errors) - limit
         if remaining > 0:
-            print(
+            _print(
                 f"[Base]   ... {remaining} additional "
                 f"{_plural(remaining, 'failure kind')}"
             )
@@ -4209,7 +4125,7 @@ class BaseHeaderCache:
     def print_type_hint_notice(self) -> None:
         total = sum(self.type_hint_errors.values())
         if total:
-            print(
+            _print(
                 f"[Base] Optional H-cache type hints unavailable for {total} "
                 f"{_plural(total, 'entry', 'entries')}; hashes still usable."
             )
@@ -4242,7 +4158,8 @@ def _local_object_data(path: Path, *, include_stat: bool = False):
         info = os.fstat(stream.fileno())
         if info.st_size >= VERIFY_PROGRESS_MIN_BYTES:
             try:
-                mapped = mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ)
+                mapped = mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ,
+                                   **({"trackfd": False} if sys.version_info >= (3, 15) else {}))
             except (OSError, ValueError):
                 pass
             else:
@@ -4292,7 +4209,7 @@ def repair_object(
         message = f"[{label} repairing] Existing asset is invalid: {name} | {invalid_reason}"
         if overall_progress is not None:
             with overall_progress.message_scope():
-                print(message)
+                _print(message)
         else:
             _worker_message(message)
     elif existed:
@@ -4310,7 +4227,7 @@ def repair_object(
                            f"{_single_line_console_text(exc)}")
             if overall_progress is not None:
                 with overall_progress.message_scope():
-                    print(message)
+                    _print(message)
             else:
                 _worker_message(message)
         else:
@@ -4965,7 +4882,7 @@ def _load_target_packages_parent_index(
             raise
 
     result = _load_packages_parent_index(reuse_content_root, oodle, expected_hash=expected_hash)
-    print("[Packages] Reusing exact target metadata from the previous patch.")
+    _print("[Packages] Reusing exact target metadata from the previous patch.")
     return result
 
 def _packages_parent_chain(
@@ -5046,7 +4963,7 @@ def collect_manifest_assets(
     try:
         for manifest in manifests:
             manifest_path, match = manifest
-            print(f"[Manifest] {manifest_path.name}")
+            _print(f"[Manifest] {manifest_path.name}")
             rows, version, section_counts, error, read_failed = next(results)
             if error is not None and read_failed and recover_invalid:
                 print_warning(f"Invalid captured manifest; recovering exact object: {error}",
@@ -5074,7 +4991,7 @@ def collect_manifest_assets(
                 failures += 1
                 continue
             assets.extend(rows)
-            print(
+            _print(
                 f"[Manifest] v{version} | Sections: "
                 + " | ".join(
                     f"{section}: {section_counts.get(section, 0)}"
@@ -5270,9 +5187,9 @@ def repair_manifest_asset(
                        f"{_single_line_console_text(exc)}")
             if overall_progress is not None:
                 with overall_progress.message_scope():
-                    print(message)
+                    _print(message)
             else:
-                print(message)
+                _print(message)
         except RepairError as exc:
             invalid_exact = (exact_object.path, _single_line_console_text(exc))
         finally:
@@ -5491,44 +5408,33 @@ def plan_manifest_downloads(
         progress.finish()
     return planned, total_bytes
 
-def _manifest_result_message(
-    asset: ManifestAsset,
-    result: ManifestRepairResult,
-) -> str:
-    status, detail, resolved_name, http_status = result
-    display_name = resolved_name or (
-        f"{asset.namespace}{asset.logical_path}!<unresolved-type>_{asset.hash_b64}"
-    )
-    if status == "downloaded":
-        return (
-            f"{http_status_label(http_status or 200)} {display_name} | "
-            f"{_single_line_console_text(detail or 'CDN')}"
-        )
-    if status == "repaired":
-        return (
-            f"{http_status_label(http_status or 200)} [Repaired] {display_name} | "
-            f"{_single_line_console_text(detail or 'CDN')}"
-        )
-    if status == "copied":
-        return f"[Copied] {display_name} | {_single_line_console_text(detail or '')}"
-    if status == "present":
-        return f"[Present] {display_name}"
+def _object_result_message(status: str, name: str, detail: str | None, http_status: int | None,
+                           *, source: str | None = None, size: int | None = None) -> str:
+    if status in {"downloaded", "repaired"}:
+        code = http_status if http_status is not None else 200
+        detail = detail or "CDN"
+    elif status in {"copied", "present"}:
+        code = "OK"
+    elif status == "failed":
+        code = http_status if http_status not in {None, 200} else "ERROR"
+        if http_status is not None and detail == f"HTTP {http_status}":
+            detail = None
+        elif not detail:
+            detail = "unknown error"
+    else:
+        code = None
+    description = " | ".join(_single_line_console_text(value) for value in (detail, source) if value)
+    fields = transfer_fields("/" + name.lstrip("/"), size=size, status=code, detail=description)
+    return f"[{status.capitalize()}] {fields}"
+
+def _manifest_result_message(asset: ManifestAsset, result: ManifestRepairResult) -> str:
+    status, detail, name, http_status = result
     if status == "skipped":
-        return (
-            f"[Skipped] {asset.namespace}{asset.logical_path} | hash {asset.hash_b64} | "
-            f"{_single_line_console_text(detail or 'type unresolved')}"
-        )
-    http = (
-        f" {http_status_label(http_status)}"
-        if http_status is not None and http_status != 200
-        else ""
-    )
-    reason = (
-        ""
-        if http_status is not None and detail == f"HTTP {http_status}"
-        else f" | {_single_line_console_text(detail or 'unknown error')}"
-    )
-    return f"[Failed]{http} {display_name}{reason}"
+        name = f"{asset.namespace}{asset.logical_path}"
+        detail = f"hash {asset.hash_b64} | {detail or 'type unresolved'}"
+    elif name is None:
+        name = f"{asset.namespace}{asset.logical_path}!<unresolved-type>_{asset.hash_b64}"
+    return _object_result_message(status, name, detail, http_status)
 
 def repair_planned_manifest_downloads(
     assets: list[ManifestAsset],
@@ -5589,7 +5495,7 @@ def repair_planned_manifest_downloads(
         result: ManifestRepairResult,
     ) -> None:
         with overall_progress.message_scope():
-            print(_manifest_result_message(asset, result), flush=True)
+            _print(_manifest_result_message(asset, result), flush=True)
 
     if workers <= 1 or len(assets) <= 1:
         results = {}
@@ -5674,8 +5580,8 @@ def _print_installed_cache_summary(
 ) -> None:
     matched_entries = sum(len(entries) if isinstance(entries, list) else 1
                           for entries in cache.entries.values())
-    print(f"{label}: {_display_path(cache.cache_dir)}")
-    print(
+    _print(f"{label}: {_display_path(cache.cache_dir)}")
+    _print(
         f"{label} targeted matches: {matched_entries} "
         f"across {requested_paths} requested logical {_plural(requested_paths, 'path')}"
     )
@@ -5879,7 +5785,7 @@ def run(
                 f"Base Cache.Windows contains no usable H.<package>.toc files: {base_cache_dir}"
             )
         fingerprint = base_toc_fingerprint(base_cache_dir)
-        print(f"[Base] H.TOC fingerprint: {fingerprint}")
+        _print(f"[Base] H.TOC fingerprint: {fingerprint}")
         if expected_base_fingerprint is not None:
             if fingerprint != expected_base_fingerprint.casefold():
                 raise RepairError(
@@ -5887,7 +5793,7 @@ def run(
                     f"(expected {expected_base_fingerprint.lower()}, actual {fingerprint}). "
                     "Verify that you selected the original unupdated Steam base."
                 )
-            print("[Base] H.TOC fingerprint matches the pinned value.")
+            _print("[Base] H.TOC fingerprint matches the pinned value.")
 
     if openwf_log is None:
         log_path, openwf_objects, ignored_historical, openwf_session_found = (
@@ -5913,22 +5819,24 @@ def run(
         content_root = resolve_content_root(target_root)
         oodle = Oodle(parallel=True) if download_workers > 1 and parallel_oodle is not False else Oodle()
 
-    print(f"Warframe/update-patch root: {_display_path(target_root)}")
-    print(f"OpenWF Content: {_display_path(content_root)}")
-    print(f"[Info] Workers: {download_workers}")
+    if bootstrap is None:
+        _print(f"[Patch] Source: {_display_path(target_root)}")
+    elif section_mode != "only-stripped":
+        _print(f"[Patch] OpenWF Content: {_display_path(content_root)}")
+    _print(f"[Patch] Workers: {download_workers}")
 
     if bootstrap is not None:
         manifest_coverage = bootstrap.coverage
         manifest_assets_raw = bootstrap.assets
         manifest_failures = 0
-        print(f"Manifests: {len(manifest_coverage.manifests)} (verified during bootstrap)")
+        _print(f"Manifests: {len(manifest_coverage.manifests)} (verified during bootstrap)")
     else:
         manifest_staging: tempfile.TemporaryDirectory[str] | None = None
         manifests = manifest_files(content_root)
         manifest_evidence_root = content_root
         if section_mode == "only-stripped":
             manifest_staging, manifest_evidence_root = _stage_manifest_evidence(content_root, staging_parent=target_root.parent)
-            print("[Sections] Manifest completion is staged temporarily; source patch metadata is not modified.")
+            _print("[Sections] Manifest completion is staged temporarily; source patch metadata is not modified.")
 
         try:
             if manifest_staging is not None:
@@ -5940,8 +5848,8 @@ def run(
                 workers=download_workers,
             )
             manifests = manifest_coverage.manifests
-            print(f"Manifests: {len(manifests)}")
-            print()
+            _print(f"Manifests: {len(manifests)}")
+            _print()
             manifest_assets_raw, manifest_failures = collect_manifest_assets(
                 manifests, oodle, recover_invalid=manifest_coverage.verified, workers=download_workers
             )
@@ -5959,22 +5867,22 @@ def run(
     if bootstrap is not None:
         bootstrap.assets.clear()
 
-    print()
-    print(
+    _print()
+    _print(
         f"Manifest assets: {len(all_manifest_assets)} unique target "
         f"{_plural(len(all_manifest_assets), 'object')} "
         f"| duplicate entries ignored: {all_duplicate_entries}"
     )
     if section_mode == "no-stripped":
-        print(f"[Sections] --no-stripped: {len(manifest_assets)} selected unique {_plural(len(manifest_assets), 'object')}.")
+        _print(f"[Sections] --no-stripped: {len(manifest_assets)} selected unique {_plural(len(manifest_assets), 'object')}.")
     elif section_mode == "only-stripped":
-        print(f"[Sections] --only-stripped: {len(manifest_assets)} selected unique {_plural(len(manifest_assets), 'object')}.")
+        _print(f"[Sections] --only-stripped: {len(manifest_assets)} selected unique {_plural(len(manifest_assets), 'object')}.")
         if stripped_output is None:
-            print("[Sections] Stripped update assets will be exported to a separate timestamped folder.")
+            _print("[Sections] Stripped update assets will be exported to a separate timestamped folder.")
         else:
-            print("[Sections] Stripped update assets will be exported to the requested output folder.")
+            _print("[Sections] Stripped update assets will be exported to the requested output folder.")
     manifest_section_totals = Counter(asset.section for asset in manifest_assets)
-    print(
+    _print(
         "Manifest assets by section (unique after dedupe): "
         + " | ".join(
             f"{section}: {manifest_section_totals.get(section, 0)}"
@@ -6000,7 +5908,7 @@ def run(
             packages_path, packages_type, packages_index = _load_target_packages_parent_index(
                 content_root, oodle, target_packages_hash, reuse_content_root
             )
-        print(
+        _print(
             f"[Packages] Parent index: {packages_path.name} | "
             f"type 0x{packages_type:X} | {packages_index.layout} | "
             f"{packages_index.entity_count} entities | {len(packages_index.parents)} indexed paths | "
@@ -6014,7 +5922,7 @@ def run(
     ):
         raise
     except RepairError as exc:
-        print(f"[Packages] Parent metadata unavailable: {_single_line_console_text(exc)}")
+        _print(f"[Packages] Parent metadata unavailable: {_single_line_console_text(exc)}")
 
     base_type_hints: dict[tuple[str, str], int] = {}
     base_group_type_hints: dict[tuple[str, str], int] = {}
@@ -6025,10 +5933,10 @@ def run(
         assert base_root is not None
         assert base_cache_dir is not None
 
-        print()
-        print("[Mode] Full update-patch completion.")
-        print(f"[Base] Original unupdated Steam base: {_display_path(base_root)}")
-        print(
+        _print()
+        _print("[Mode] Full update-patch completion.")
+        _print(f"[Base] Original unupdated Steam base: {_display_path(base_root)}")
+        _print(
             "[Base] Comparing target manifest hashes against the base H cache. "
             "Changed/new assets are patch candidates; manifest FontCache assets are "
             "also included proactively because the client may request them even when "
@@ -6081,13 +5989,13 @@ def run(
                            if (hint := all_base_type_hints.get(key)) is not None}
         del all_base_type_hints, needed_base_keys, needed_groups, repair_keys
 
-        print(
+        _print(
             "[Base] Comparison result: "
             f"changed/new: {changed_new_candidates} | "
             f"unchanged: {unchanged_base} | "
             f"unknown: {unknown_base}"
         )
-        print(
+        _print(
             "[FontCache] Proactive manifest coverage: "
             f"{len(fontcache_assets)} target assets | "
             f"already changed/new: {fontcache_already_selected} | "
@@ -6104,9 +6012,9 @@ def run(
     else:
         changed_new_candidates = 0
         proactive_fontcache = []
-        print()
-        print("[Mode] Patch-types-only diagnostic repair.")
-        print(
+        _print()
+        _print("[Mode] Patch-types-only diagnostic repair.")
+        _print(
             "[Mode] Base comparison is intentionally disabled in this diagnostic mode. "
             "FontCache candidates are taken directly from the target manifests and type "
             "resolution may use patch-local evidence plus the matching Warframe.x64.exe."
@@ -6126,7 +6034,7 @@ def run(
 
     # Do not keep the full base/manifest index alive while building patch type evidence.
     observations = scan_existing_content_objects(content_root)
-    print(f"Existing patch CDN objects: {len(observations)}")
+    _print(f"Existing patch CDN objects: {len(observations)}")
 
     type_resolver = build_type_resolver(
         target_root,
@@ -6147,14 +6055,14 @@ def run(
     if section_mode == "only-stripped":
         stripped_output_root = _create_stripped_output_root(stripped_output)
         repair_content_root = stripped_output_root / "OpenWF" / "Content"
-        print(f"[Sections] Stripped output: {_display_path(stripped_output_root)}")
-        print("[Sections] Source patch OpenWF/Content is not modified; output uses the same OpenWF/Content layout.")
+        _print(f"[Sections] Stripped output: {_display_path(stripped_output_root)}")
+        _print("[Sections] Source patch OpenWF/Content is not modified; output uses the same OpenWF/Content layout.")
 
-    print()
+    _print()
     if full_completion:
-        print(f"Manifest completion candidates: {len(repair_assets)}")
+        _print(f"Manifest completion candidates: {len(repair_assets)}")
     else:
-        print(f"FontCache manifest candidates: {len(repair_assets)}")
+        _print(f"FontCache manifest candidates: {len(repair_assets)}")
 
     preflight_results: dict[
         ManifestAssetKey,
@@ -6180,14 +6088,14 @@ def run(
     plan_suffix = (
         f" | Workers: {active_download_workers}" if planned_download_files else ""
     )
-    print(
+    _print(
         f"[Info] Asset CDN downloads: {planned_download_files} "
         f"{_plural(planned_download_files, 'file')} | "
         f"{_format_bytes(planned_download_bytes)}{plan_suffix}"
     )
     _report_download_space(repair_content_root, planned_download_bytes)
     if openwf_objects:
-        print(
+        _print(
             "[Info] Direct OpenWF 404 fallback objects are outside the manifest-size total; "
             "their sizes are known only if those fallback downloads are needed."
         )
@@ -6220,7 +6128,7 @@ def run(
             )
         finally:
             overall_download_progress.finish()
-        print(
+        _print(
             f"[Saving] Completed asset CDN data: "
             f"{_format_bytes(overall_download_progress.completed)} / "
             f"{_format_bytes(overall_download_progress.total)} | "
@@ -6287,29 +6195,29 @@ def run(
             manifest_section_results[asset.section]["failed"] += 1
 
         if status != "present" and not already_reported:
-            print(_manifest_result_message(asset, result), flush=True)
+            _print(_manifest_result_message(asset, result), flush=True)
 
     openwf_objects = list(remaining_openwf)
     del downloaded_results, preflight_results, remaining_openwf
 
     if log_path is not None:
-        print()
-        print(f"[OpenWF] Trace log: {_display_path(log_path)}")
+        _print()
+        _print(f"[OpenWF] Trace log: {_display_path(log_path)}")
         if not openwf_session_found:
             print_warning(
                 "No current-session 'Using log file:' marker was found; exact 404 recovery "
                 "is skipped instead of using historical entries.",
                 prefix="[OpenWF]",
             )
-        print(f"[OpenWF] Current-session exact 404 type hints used for manifest candidates: {manifest_404_hint_count}")
-        print(f"[OpenWF] Remaining unique hashed asset 404s for direct recovery: {len(openwf_objects)}")
+        _print(f"[OpenWF] Current-session exact 404 type hints used for manifest candidates: {manifest_404_hint_count}")
+        _print(f"[OpenWF] Remaining unique hashed asset 404s for direct recovery: {len(openwf_objects)}")
         if ignored_historical:
-            print(
+            _print(
                 f"[OpenWF] Ignoring {ignored_historical} unique 404s from older "
                 "server sessions in the same daily log."
             )
         if section_filtered_404s:
-            print(
+            _print(
                 f"[OpenWF] Ignoring {section_filtered_404s} current-session "
                 f"{_plural(section_filtered_404s, '404')} "
                 "outside the selected manifest-section mode."
@@ -6340,21 +6248,19 @@ def run(
                 openwf_present += 1
             elif status == "downloaded":
                 openwf_downloaded += 1
-                _worker_message(f"[OpenWF {_color('200', ANSI_GREEN, sys.stdout)}] {name}")
+                _worker_message(_object_result_message(status, name, detail, http_status, source="OpenWF"))
             elif status == "repaired":
                 openwf_repaired += 1
-                _worker_message(f"[OpenWF {_color(str(http_status or 200), ANSI_GREEN, sys.stdout)}] [Repaired] {name} | {_single_line_console_text(detail)}")
+                _worker_message(_object_result_message(status, name, detail, http_status, source="OpenWF"))
             else:
                 openwf_failed += 1
-                http = f" {http_status_label(http_status)}" if http_status is not None and http_status != 200 else ""
-                reason = "" if http_status is not None and detail == f"HTTP {http_status}" else f" | {_single_line_console_text(detail)}"
-                _worker_message(f"[OpenWF failed]{http} {name}{reason}")
+                _worker_message(_object_result_message("failed", name, detail, http_status, source="OpenWF"))
     finally:
         results.close()
 
-    print()
+    _print()
     if oodle.path is not None:
-        print(f"Oodle: {_display_path(oodle.path)}")
+        _print(f"Oodle: {_display_path(oodle.path)}")
 
     summary_label = (
         "Stripped export"
@@ -6363,7 +6269,7 @@ def run(
         else "FontCache repair"
     )
     copied_summary = f"Copied: {manifest_copied} | " if manifest_copied else ""
-    print(
+    _print(
         f"{summary_label}: "
         f"Present: {manifest_present} | "
         f"{copied_summary}"
@@ -6377,7 +6283,7 @@ def run(
         if full_completion
         else "FontCache repair by manifest section (unique candidates):"
     )
-    print(section_summary_label)
+    _print(section_summary_label)
     for section in MANIFEST_SECTION_NAMES:
         counts = manifest_section_results[section]
         candidates = sum(counts.values())
@@ -6386,7 +6292,7 @@ def run(
             if counts.get("copied", 0)
             else ""
         )
-        print(
+        _print(
             f"  {section}: Candidates: {candidates} | "
             f"Present: {counts.get('present', 0)} | "
             f"{copied_section}"
@@ -6396,15 +6302,15 @@ def run(
             f"Skipped: {counts.get('skipped', 0)}"
         )
 
-    print(f"Manifest parse failures: {manifest_failures}")
+    _print(f"Manifest parse failures: {manifest_failures}")
     coverage_label = {
         "verified-complete": "Verified + complete",
         "verified-recovered": f"Verified + recovered ({manifest_coverage.recovered} restored)",
         "unverified": "Unverified",
     }.get(manifest_coverage.state, manifest_coverage.state)
-    print(f"Manifest coverage: {coverage_label}")
+    _print(f"Manifest coverage: {coverage_label}")
     if full_completion:
-        print(
+        _print(
             "Base comparison: "
             f"Unchanged: {unchanged_base} | "
             f"Changed/new candidates: {changed_new_candidates} | "
@@ -6412,7 +6318,7 @@ def run(
             f"Unknown: {unknown_base}"
         )
     if log_path is not None:
-        print(
+        _print(
             "OpenWF 404 recovery: "
             f"Present: {openwf_present} | "
             f"Downloaded: {openwf_downloaded} | "
@@ -6421,7 +6327,7 @@ def run(
         )
 
     if patch_types_only and manifest_skipped:
-        print(
+        _print(
             "NOTE: Some FontCache entries could not be assigned a type in "
             "--patch-types-only mode. The script tried patch-local evidence and the "
             "matching Warframe.x64.exe; no original-base type hints are available "
@@ -6447,17 +6353,15 @@ def run(
         return 1
 
     if section_mode == "only-stripped" and stripped_output_root is not None:
-        print(f"Stripped export completed successfully: {_display_path(stripped_output_root)}")
+        _print(f"[Patch] Stripped export completed successfully: {_display_path(stripped_output_root)}")
     else:
-        print("Repair completed successfully.")
+        _print("[Patch] Completion finished successfully.")
     return 0
 
 # Launcherless bootstrap. The index establishes the loose target inventory, while
 # H.Cache identifies the target B.Cache manifests used for object-level comparison.
-INDEX_URLS = (CDN_BASE + "index.txt", "https://origin.warframe.com/origin/00000000/index.txt")
 MAX_INDEX_BYTES = 16 * 1024 * 1024
 MAX_EXE_BYTES = 512 * 1024 * 1024
-
 
 @dataclass(frozen=True, slots=True)
 class LauncherIndex:
@@ -6496,7 +6400,6 @@ def parse_launcher_index(data: bytes | bytearray) -> LauncherIndex:
         raise RepairError("Incomplete index.txt: need a target executable and Cache.Windows inventory.")
     return LauncherIndex(*executable, cache_entries)
 
-
 def _read_launcher_index(index_file: Path | None) -> bytes:
     if index_file is not None:
         with index_file.open("rb") as stream:
@@ -6505,7 +6408,7 @@ def _read_launcher_index(index_file: Path | None) -> bytes:
             raise RepairError("index.txt exceeds the size limit.")
         return data
     failures = []
-    for url in INDEX_URLS:
+    for url in (CDN_BASE + "index.txt", "https://origin.warframe.com/origin/00000000/index.txt"):
         try:
             data, status = _curl_download_bytes(url, "index.txt", max_bytes=MAX_INDEX_BYTES)
             if status == 200:
@@ -6515,7 +6418,6 @@ def _read_launcher_index(index_file: Path | None) -> bytes:
         except (OSError, RepairError) as exc:
             failures.append(str(exc))
     raise RepairError(f"Could not obtain a valid index.txt: {'; '.join(failures)}. Supply a current captured index with --index.")
-
 
 def _bootstrap_executable(target: Path, base_root: Path, reuse_root: Path | None, index: LauncherIndex) -> Path:
     import lzma
@@ -6530,6 +6432,7 @@ def _bootstrap_executable(target: Path, base_root: Path, reuse_root: Path | None
                 with _local_object_data(candidate) as data:
                     if hashlib.md5(data, usedforsecurity=False).hexdigest() == digest:
                         atomic_write(destination, data, progress_label="Copying", display_name=destination.name)
+                        _print(f"[Copied] {transfer_fields(destination.name, size=len(data), status='MD5 OK')}")
                         return destination
             except OSError:
                 continue
@@ -6552,8 +6455,8 @@ def _bootstrap_executable(target: Path, base_root: Path, reuse_root: Path | None
     if hashlib.md5(raw, usedforsecurity=False).hexdigest() != digest:
         raise RepairError("Target executable MD5 differs from index.txt.")
     atomic_write(destination, raw, progress_label="Saving", display_name=destination.name)
+    _print(f"[Extracted] {transfer_fields(destination.name, size=len(raw), status='MD5 OK')}")
     return destination
-
 
 def _reuse_exact_object(root: Path | None, content_root: Path, name: str, expected_hash: str, oodle: Oodle) -> bool:
     if root is None:
@@ -6568,7 +6471,6 @@ def _reuse_exact_object(root: Path | None, content_root: Path, name: str, expect
     except (OSError, RepairError):
         return False
 
-
 @dataclass(slots=True)
 class LauncherlessMetadata:
     target_root: Path
@@ -6577,7 +6479,6 @@ class LauncherlessMetadata:
     assets: list[ManifestAsset]
     tables: ExeTypeTables
     packages: tuple[Path, int, PackagesParentIndex]
-
 
 def bootstrap_launcherless(
     target: Path,
@@ -6598,8 +6499,11 @@ def bootstrap_launcherless(
     reuse_root = _io_path(reuse_root) if reuse_root is not None else None
     reuse_content_root = _io_path(reuse_content_root) if reuse_content_root is not None else None
     index_file = _io_path(index_file) if index_file is not None else None
+    _print("[Launcherless] Checking target index...")
     index_data = _read_launcher_index(index_file)
     launcher_index = parse_launcher_index(index_data)
+    _print(f"[{'Loaded' if index_file is not None else 'Downloaded'}] "
+           + transfer_fields("/index.txt", size=len(index_data), status="OK" if index_file is not None else 200))
     executable = _bootstrap_executable(target, base_root, reuse_root, launcher_index)
     oodle = Oodle(parallel=parallel_oodle and workers > 1)
     if type_cache is None:
@@ -6607,7 +6511,7 @@ def bootstrap_launcherless(
     else:
         tables, hit = cached_exe_type_tables(executable, type_cache, workers=workers)
         if hit:
-            print("[Types] Reused matching executable type tables from cache.")
+            _print("[Types] Reused matching executable type tables from cache.")
     resolver = TypeResolver(tables, None, None)
     inferred = resolver.resolve_current("/B.Cache.Windows.bin", "0")[0]
     if manifest_type is None:
@@ -6621,7 +6525,9 @@ def bootstrap_launcherless(
     if body is None or index is None:
         raise RepairError(f"Could not verify target H.Cache: {error or status}.")
     content = target / "OpenWF" / "Content"
-    atomic_write(local_path(content, "0/" + _h_cache_filename(manifest_type)), body)
+    h_name = "0/" + _h_cache_filename(manifest_type)
+    atomic_write(local_path(content, h_name), body)
+    _print(_object_result_message("downloaded", h_name, None, status, size=len(body)))
     # Reuse manifests solely when the exact expected embedded hash is verified.
     if reuse_content_root is not None:
         def reuse_manifest(item):
@@ -6676,13 +6582,14 @@ def bootstrap_launcherless(
 
     # Detect a live update while collecting the bootstrap metadata. The
     # sentinel is mutable; all subsequent assets use immutable exact hashes.
+    _print("[Launcherless] Rechecking target metadata...")
     if _read_launcher_index(index_file) != index_data:
         raise RepairError("index.txt changed during bootstrap; refusing a mixed target.")
     _, current, error, _ = _download_official_h_cache(manifest_type, oodle)
     if current is None or current.entries != index.entries:
         raise RepairError(f"H.Cache changed or could not be verified during bootstrap: {error or 'target changed'}")
     atomic_write(local_path(content, "0/UNMANAGED"), b"")
-    print("[Launcherless] Verified target EXE, H.Cache, B.Cache and Packages.bin.")
+    _print("[Launcherless] Verified target EXE, H.Cache, B.Cache and Packages.bin.")
     return LauncherlessMetadata(target, oodle, coverage, assets, tables, packages_index)
 
 def validate_frozen_patch_runtime() -> None:

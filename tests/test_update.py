@@ -169,7 +169,7 @@ class UpdateTests(NctTestBase):
             work = root / "temp" / "update_test"
             source.write_bytes(b"application")
             runtime.mkdir()
-            (runtime / "python314.dll").write_bytes(b"runtime")
+            (runtime / "python315.dll").write_bytes(b"runtime")
             work.mkdir(parents=True)
             with (
                 mock.patch.object(update.sys, "executable", str(source)),
@@ -179,7 +179,7 @@ class UpdateTests(NctTestBase):
             self.assertEqual(copied, work / "NinjaCaptureToolUpdater.exe")
             self.assertEqual(copied.read_bytes(), b"application")
             self.assertEqual(
-                (work / common.FROZEN_RUNTIME_DIR_NAME / "python314.dll").read_bytes(),
+                (work / common.FROZEN_RUNTIME_DIR_NAME / "python315.dll").read_bytes(),
                 b"runtime",
             )
             validate_copy.assert_called_once_with(copied)
@@ -582,7 +582,7 @@ class UpdateTests(NctTestBase):
             old_runtime.mkdir(parents=True)
             new_runtime.mkdir(parents=True)
             (old_runtime / "obsolete.dll").write_bytes(b"old-runtime")
-            (new_runtime / "python314.dll").write_bytes(b"new-runtime")
+            (new_runtime / "python315.dll").write_bytes(b"new-runtime")
             (install / "NinjaCaptureTool.exe").write_bytes(b"old-main")
             (stage / "NinjaCaptureTool.exe").write_bytes(b"new-main")
             self._write_stage_release_manifest(stage)
@@ -591,7 +591,7 @@ class UpdateTests(NctTestBase):
 
             self.assertFalse((install / common.FROZEN_RUNTIME_DIR_NAME / "obsolete.dll").exists())
             self.assertEqual(
-                (install / common.FROZEN_RUNTIME_DIR_NAME / "python314.dll").read_bytes(),
+                (install / common.FROZEN_RUNTIME_DIR_NAME / "python315.dll").read_bytes(),
                 b"new-runtime",
             )
             self.assertEqual((install / "NinjaCaptureTool.exe").read_bytes(), b"new-main")
@@ -605,7 +605,7 @@ class UpdateTests(NctTestBase):
                 (install / common.FROZEN_RUNTIME_DIR_NAME / "obsolete.dll").read_bytes(),
                 b"old-runtime",
             )
-            self.assertFalse((install / common.FROZEN_RUNTIME_DIR_NAME / "python314.dll").exists())
+            self.assertFalse((install / common.FROZEN_RUNTIME_DIR_NAME / "python315.dll").exists())
             self.assertEqual((install / "NinjaCaptureTool.exe").read_bytes(), b"old-main")
 
     def test_updater_preserves_work_when_install_rollback_is_incomplete(self) -> None:
@@ -1318,7 +1318,7 @@ class UpdateTests(NctTestBase):
             (install / common.FROZEN_RUNTIME_DIR_NAME / "old.dll").write_bytes(b"old-runtime")
             (install / "NinjaCaptureTool.exe").write_bytes(b"old-exe")
             (stage / common.FROZEN_RUNTIME_DIR_NAME).mkdir(parents=True)
-            (stage / common.FROZEN_RUNTIME_DIR_NAME / "python314.dll").write_bytes(b"new-runtime")
+            (stage / common.FROZEN_RUNTIME_DIR_NAME / "python315.dll").write_bytes(b"new-runtime")
             (stage / "NinjaCaptureTool.exe").write_bytes(b"new-exe")
             (stage / "README.txt").write_text("new readme", encoding="utf-8")
             self._write_stage_release_manifest(stage)
@@ -1346,7 +1346,7 @@ class UpdateTests(NctTestBase):
             self.assertFalse((stage / common.FROZEN_RUNTIME_DIR_NAME).exists())
             self.assertFalse((stage / common.RELEASE_MANIFEST_FILE).exists())
             self.assertFalse((stage / "NinjaCaptureTool.exe").exists())
-            self.assertEqual((install / common.FROZEN_RUNTIME_DIR_NAME / "python314.dll").read_bytes(), b"new-runtime")
+            self.assertEqual((install / common.FROZEN_RUNTIME_DIR_NAME / "python315.dll").read_bytes(), b"new-runtime")
             self.assertEqual((install / "NinjaCaptureTool.exe").read_bytes(), b"new-exe")
 
             update.rollback_staged_release(changes, backup)
@@ -1375,7 +1375,7 @@ class UpdateTests(NctTestBase):
             (install / "data" / "licenses" / "old.txt").write_text("old license", encoding="utf-8")
 
             (stage / common.FROZEN_RUNTIME_DIR_NAME).mkdir(parents=True)
-            (stage / common.FROZEN_RUNTIME_DIR_NAME / "python314.dll").write_bytes(b"new-runtime")
+            (stage / common.FROZEN_RUNTIME_DIR_NAME / "python315.dll").write_bytes(b"new-runtime")
             (stage / "NinjaCaptureTool.exe").write_bytes(b"new-exe")
             (stage / "README.txt").write_text("new readme", encoding="utf-8")
             (stage / "data" / "licenses").mkdir(parents=True)

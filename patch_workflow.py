@@ -3,39 +3,39 @@ from __future__ import annotations
 
 import copy
 import os
+import stat
 import tempfile
 import time
 from pathlib import Path
 
 import cache as engine
-from common import TOOL_DIR, display_path_text, io_path, resolve_io_path
-
+from common import TOOL_DIR, display_path_text, io_path, print_console, resolve_io_path, path_is_reparse_point
 
 def _overlap(first: Path, second: Path) -> bool:
     first, second = resolve_io_path(first), resolve_io_path(second)
     return first.is_relative_to(second) or second.is_relative_to(first)
 
-
 def _require_disjoint(path: Path, read_only: Path, label: str) -> None:
     if _overlap(path, read_only):
         raise engine.RepairError(f"{label} must be separate from read-only input: {display_path_text(read_only)}")
-
 
 def _reject_linked_output_tree(root: Path) -> None:
     # A portable capture normally contains plain files and directories only.
     # Do not let a junction/symlink redirect a repair's writes to the Steam base.
     root = io_path(root)
+    if path_is_reparse_point(root):
+        raise engine.RepairError(f"Refusing a linked output path: {display_path_text(root)}")
     if not root.exists():
         return
     pending = [root]
     while pending:
         with os.scandir(pending.pop()) as entries:
             for entry in entries:
-                if entry.is_symlink() or getattr(entry, "is_junction", lambda: False)():
+                if entry.is_symlink() or (os.name == "nt" and
+                        entry.stat(follow_symlinks=False).st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT):
                     raise engine.RepairError(f"Refusing a linked output path: {display_path_text(entry.path)}")
                 if entry.is_dir(follow_symlinks=False):
                     pending.append(entry.path)
-
 
 def _new_output_path() -> Path:
     parent = TOOL_DIR / "output"
@@ -46,7 +46,6 @@ def _new_output_path() -> Path:
         candidate = parent / f"{timestamp}_{suffix}"
         suffix += 1
     return candidate
-
 
 def validate_capture_completion(args, metadata_root: Path) -> None:
     base = Path(display_path_text(resolve_io_path(args.steam_base.expanduser())))
@@ -64,18 +63,16 @@ def validate_capture_completion(args, metadata_root: Path) -> None:
     # Pin the base before the launcher starts downloading, not just afterward.
     args.base_fingerprint = actual
 
-
 def complete_capture(args, session_root: Path) -> int:
     content = io_path(session_root / "OpenWF" / "Content")
     if not engine.manifest_files(content) and not engine.h_cache_files(content):
-        print("[Patch] WARNING: No captured B.Cache or H.Cache metadata; patch completion is unavailable.")
+        print_console("[Patch] WARNING: No captured B.Cache or H.Cache metadata; patch completion is unavailable.")
         return 1
     completion = copy.copy(args)
     completion.repair = session_root
     completion.output = None
-    print("\n[Patch] Completing captured update patch against the read-only Steam base.")
+    print_console("\n[Patch] Completing captured update patch against the read-only Steam base.")
     return run_patch_command(completion)
-
 
 def run_patch_command(args) -> int:
     base = Path(display_path_text(resolve_io_path(args.steam_base.expanduser())))
@@ -151,6 +148,8 @@ def run_patch_command(args) -> int:
     if io_path(output).exists():
         raise engine.RepairError(f"Launcherless output already exists: {output}. Use a new directory.")
     io_path(output.parent).mkdir(parents=True, exist_ok=True)
+    print_console(f"[Launcherless] Output: {output}")
+    print_console(f"[Base] Original unupdated Steam base: {base}")
     bootstrap_options = dict(
         index_file=args.index,
         manifest_type=args.manifest_type,

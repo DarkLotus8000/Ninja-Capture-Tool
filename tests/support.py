@@ -216,7 +216,7 @@ class NctTestBase(unittest.TestCase):
         licenses.mkdir(parents=True)
         runtime = stage / common.FROZEN_RUNTIME_DIR_NAME
         runtime.mkdir()
-        (runtime / "python314.dll").write_bytes(b"runtime")
+        (runtime / "python315.dll").write_bytes(b"runtime")
         (stage / "NinjaCaptureTool.exe").write_bytes(b"exe")
         (stage / "config.json").write_text(json.dumps(nct_config.DEFAULT_CONFIG), encoding="utf-8")
         (stage / "README.txt").write_text("readme", encoding="utf-8")
@@ -285,7 +285,7 @@ class NctTestBase(unittest.TestCase):
             "NinjaCaptureTool.exe": b"main",
             "config.json": json.dumps(nct_config.DEFAULT_CONFIG).encode(),
             "README.txt": b"readme",
-            f"{common.FROZEN_RUNTIME_DIR_NAME}/python314.dll": b"runtime",
+            f"{common.FROZEN_RUNTIME_DIR_NAME}/python315.dll": b"runtime",
             "data/licenses/Ninja-Capture-Tool-LICENSE.txt": b"GNU GENERAL PUBLIC LICENSE\nVersion 3, 29 June 2007",
             "data/licenses/test-LICENSE.txt": b"license",
         }

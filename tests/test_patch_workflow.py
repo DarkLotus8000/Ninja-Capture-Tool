@@ -12,13 +12,11 @@ import config
 import cache as engine
 import patch_workflow as workflow
 
-
 def args(*values):
     parser = config.build_argument_parser()
     parsed = parser.parse_args(values)
     config.validate_patch_arguments(parser, parsed)
     return parsed
-
 
 class PatchWorkflowTests(unittest.TestCase):
     def test_worker_validation(self):

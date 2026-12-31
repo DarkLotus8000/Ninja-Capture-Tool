@@ -52,8 +52,7 @@ class WindowsProxyTests(NctTestBase):
             with (
                 mock.patch.dict(nct.sys.modules, modules),
                 mock.patch.object(capture, "CaptureAddon", return_value=object()),
-                mock.patch.object(nct, "patch_mitmproxy_1223_quic_host_filter", return_value=True),
-                mock.patch.object(nct, "patch_mitmproxy_1223_local_process_metadata", return_value=True),
+                mock.patch.object(nct, "patch_mitmproxy_local_process_metadata", return_value=True),
                 mock.patch.object(nct, "prepare_windows_local_capture_runtime") as prepare_runtime,
             ):
                 nct.asyncio.run(nct.run_proxy_worker(session, "local:Launcher.exe", 0, "off", manifest_path=manifest))
@@ -149,39 +148,7 @@ class WindowsProxyTests(NctTestBase):
             self.assertEqual(args[:2], (proxy_handler, auth_handler))
             self.assertIsInstance(args[2], capture.ManualFetchRedirectHandler)
 
-    def test_mitmproxy_1223_quic_host_filter_patch_uses_safe_protocol_detection(self) -> None:
-        class FakeNeedsMoreData(Exception):
-            pass
-
-        class FakeNextLayer:
-            @staticmethod
-            def _get_client_hello(context, data_client):
-                return "tcp-original"
-
-        next_layer = ModuleType("mitmproxy.addons.next_layer")
-        next_layer.NextLayer = FakeNextLayer
-        next_layer.NeedsMoreData = FakeNeedsMoreData
-        next_layer._starts_like_quic = lambda data, address: data.startswith(b"QUIC")
-        next_layer.starts_like_dtls_record = lambda data: data.startswith(b"DTLS")
-        next_layer.quic_parse_client_hello_from_datagrams = lambda datagrams: None
-        next_layer.dtls_parse_client_hello = lambda data: None
-        addons = ModuleType("mitmproxy.addons")
-        addons.next_layer = next_layer
-        mitmproxy = ModuleType("mitmproxy")
-        mitmproxy.__path__ = []
-        mitmproxy.addons = addons
-        tcp_context = SimpleNamespace(client=SimpleNamespace(transport_protocol="tcp"), server=SimpleNamespace(address=("1.2.3.4", 443)))
-        udp_context = SimpleNamespace(client=SimpleNamespace(transport_protocol="udp"), server=SimpleNamespace(address=("1.2.3.4", 443)))
-        modules = {"mitmproxy": mitmproxy, "mitmproxy.addons": addons, "mitmproxy.addons.next_layer": next_layer}
-        with mock.patch.dict(nct.sys.modules, modules):
-            self.assertTrue(nct.patch_mitmproxy_1223_quic_host_filter())
-            patched = FakeNextLayer._get_client_hello
-            self.assertEqual(patched(tcp_context, b"anything"), "tcp-original")
-            self.assertIsNone(patched(udp_context, b"short"))
-            with self.assertRaises(FakeNeedsMoreData):
-                patched(udp_context, b"QUIC incomplete")
-
-    def test_mitmproxy_1223_local_process_metadata_patch_copies_redirector_metadata(self) -> None:
+    def test_mitmproxy_local_process_metadata_patch_copies_redirector_metadata(self) -> None:
         class FakeLiveConnectionHandler:
             def __init__(self, reader, writer, options, mode):
                 self.client = SimpleNamespace()
@@ -202,7 +169,7 @@ class WindowsProxyTests(NctTestBase):
         values = {"pid": 24680, "process_name": r"C:\Games\Warframe\Warframe.x64.exe"}
         writer = SimpleNamespace(get_extra_info=lambda name: values.get(name))
         with mock.patch.dict(nct.sys.modules, modules):
-            self.assertTrue(nct.patch_mitmproxy_1223_local_process_metadata())
+            self.assertTrue(nct.patch_mitmproxy_local_process_metadata())
             handler = FakeLiveConnectionHandler(None, writer, None, None)
 
         self.assertEqual(handler.client._nct_process_pid, 24680)

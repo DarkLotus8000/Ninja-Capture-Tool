@@ -5,13 +5,13 @@ Capture Warframe CDN responses for OpenWF. Can be used to make **Update Patches*
 ## Requirements
 
 - Windows 10 (64-bit) or newer
-- Python 3.14 (not required for release executable)
+- Python 3.15.3 or newer stable 3.15 release (not required for release executable)
 
 May not work on other operating systems through Wine.
 
 ```text
-py -3.14 -m pip install -r requirements.txt
-py -3.14 ninja_capture_tool.py
+py -3.15 -m pip install -r requirements.txt
+py -3.15 ninja_capture_tool.py
 ```
 
 ## Usage
@@ -99,8 +99,8 @@ Completion options also apply after normal capture with `--steam-base`. `--index
 Set `VERSION` in `common.py`, then run:
 
 ```bat
-py -3.14 -m pip install pyinstaller
-py -3.14 build_release.py
+py -3.15 -m pip install pyinstaller
+py -3.15 build_release.py
 ```
 
 Add `-e` / `--extract` to also extract the release ZIP.

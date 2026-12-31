@@ -14,6 +14,7 @@ import stat
 import sys
 import threading
 import time
+import unicodedata
 import uuid
 from contextlib import contextmanager
 from ctypes import wintypes
@@ -51,7 +52,7 @@ def _reject_nonfinite_json(value: str):
 def parse_json(data: str | bytes):
     return json.loads(data, object_pairs_hook=_no_duplicate_keys, parse_constant=_reject_nonfinite_json)
 
-MITMPROXY_VERSION = "12.2.3"
+MITMPROXY_VERSION = "12.3.2"
 STEAM_CLIENT_VERSION = "1.8.2"
 TARGET_HOST = "content.warframe.com"
 ALLOW_HOSTS_REGEX = r"^content\.warframe\.com(?::\d+)?$"
@@ -70,11 +71,12 @@ ANSI_YELLOW = "\x1b[33m"
 ANSI_GREEN = "\x1b[32m"
 ANSI_CYAN = "\x1b[36m"
 _COLOR_SUPPORT_LOCK = threading.Lock()
-_COLOR_SUPPORT_CACHE: dict[int, bool] = {}
-_SEVERITY_TOKEN_RE = re.compile(r"(?m)^(\[Proxy\] )?(ERROR:|WARNING:)")
+_COLOR_SUPPORT_CACHE: dict[tuple[int, int], bool] = {}
+_SEVERITY_TOKEN_RE = re.compile(r"(?m)^(\[[^\]\r\n]+\] )?(ERROR:|WARNING:)")
 _HTTP_STATUS_TOKEN_RE = re.compile(r"(?<=\| )(\d{3})(?= \|)")
+_LEADING_STATUS_TOKEN_RE = re.compile(r"(?m)^(\[(?:Downloaded|Repaired|Copied|Present|Failed|Skipped|Saved|Duplicate|Conflict|Loaded|Extracted)\] )(\d{3}|OK|ERROR)(?= \|)")
 _HTTP_DEBUG_STATUS_TOKEN_RE = re.compile(r"(?<=HTTP )(\d{3})(?=[:\s])")
-_TRANSIENT_PROGRESS_RE = re.compile(r"(?m)^(\[(?:Saving|Extracting|Waiting|Update)\] )(.+?)( \| )")
+_TRANSIENT_PROGRESS_RE = re.compile(r"(?m)^(\[(?:Saving|Extracting|Waiting|Update|Downloading|Verifying|Copying|Decompressing|Fingerprinting EXE)\] )(.+?)( \| )")
 
 def encode_worker_message(message_type: str, **payload: object) -> str:
     return _WORKER_MESSAGE_PREFIX + json.dumps(
@@ -106,13 +108,13 @@ def _enable_windows_virtual_terminal(stream) -> bool:
         mode = ctypes.c_uint32()
         if not kernel32.GetConsoleMode(ctypes.c_void_p(handle), ctypes.byref(mode)):
             return False
-        enable_virtual_terminal_processing = 0x0004
-        if mode.value & enable_virtual_terminal_processing:
+        flags = 0x0001 | 0x0004  # Processed output and virtual-terminal processing.
+        if mode.value & flags == flags:
             return True
         return bool(
             kernel32.SetConsoleMode(
                 ctypes.c_void_p(handle),
-                mode.value | enable_virtual_terminal_processing,
+                mode.value | flags,
             )
         )
     except (AttributeError, OSError, ValueError):
@@ -125,7 +127,7 @@ def console_supports_color(stream) -> bool:
     try:
         if not stream.isatty():
             return False
-        key = stream.fileno()
+        key = (id(stream), stream.fileno())
     except (AttributeError, OSError, ValueError):
         return False
     with _COLOR_SUPPORT_LOCK:
@@ -138,6 +140,9 @@ def console_supports_color(stream) -> bool:
 
 def _colored(token: str, color: str) -> str:
     return f"{color}{token}\x1b[0m"
+
+def color_console_token(token: str, color: str, stream) -> str:
+    return _colored(token, color) if console_supports_color(stream) else token
 
 def style_console_text(message: str, stream, *, status_tokens: bool = False) -> str:
     """Color only semantic status tokens; redirected output remains plain text."""
@@ -153,8 +158,7 @@ def style_console_text(message: str, stream, *, status_tokens: bool = False) -> 
     if not status_tokens:
         return styled
 
-    def http_replacement(match: re.Match[str]) -> str:
-        token = match.group(1)
+    def styled_http_token(token: str) -> str:
         code = int(token)
         if 200 <= code < 300 and code != 206:
             color = ANSI_GREEN
@@ -170,9 +174,17 @@ def style_console_text(message: str, stream, *, status_tokens: bool = False) -> 
         lambda match: match.group(1) + _colored(match.group(2), ANSI_CYAN) + match.group(3),
         styled,
     )
-    styled = _HTTP_STATUS_TOKEN_RE.sub(http_replacement, styled)
-    styled = _HTTP_DEBUG_STATUS_TOKEN_RE.sub(http_replacement, styled)
-    styled = re.sub(r"(?<=\| )OK(?= \|)", lambda match: _colored(match.group(0), ANSI_GREEN), styled)
+    def leading_status(match: re.Match[str]) -> str:
+        prefix, token = match.groups()
+        if token in {"OK", "ERROR"}:
+            return prefix + _colored(token, ANSI_GREEN if token == "OK" else ANSI_RED)
+        return prefix + styled_http_token(token)
+
+    styled = _LEADING_STATUS_TOKEN_RE.sub(leading_status, styled)
+    styled = _HTTP_STATUS_TOKEN_RE.sub(lambda match: styled_http_token(match.group(1)), styled)
+    styled = _HTTP_DEBUG_STATUS_TOKEN_RE.sub(lambda match: styled_http_token(match.group(1)), styled)
+    styled = re.sub(r"(?<=\| )(?:OK|ERROR)(?= \|)",
+                    lambda match: _colored(match.group(0), ANSI_GREEN if match.group(0) == "OK" else ANSI_RED), styled)
     styled = styled.replace("MD5 OK", _colored("MD5 OK", ANSI_GREEN))
     return styled
 
@@ -194,7 +206,6 @@ def get_tool_dir() -> Path:
 TOOL_DIR = get_tool_dir()
 FROZEN_RUNTIME_DIR_NAME = "runtime"
 DATA_DIR = TOOL_DIR / "data"
-_LOCAL_APP_DATA_FOLDER_ID = "f1b32785-6fba-4fcf-9d55-7b8e7f157091"
 
 class _GUID(ctypes.Structure):
     _fields_ = [
@@ -223,7 +234,7 @@ def windows_local_app_data_directory() -> Path:
         ole32.CoTaskMemFree.argtypes = [ctypes.c_void_p]
         ole32.CoTaskMemFree.restype = None
 
-        folder_id = _guid(_LOCAL_APP_DATA_FOLDER_ID)
+        folder_id = _guid("f1b32785-6fba-4fcf-9d55-7b8e7f157091")
         result_path = ctypes.c_void_p()
         result = shell32.SHGetKnownFolderPath(ctypes.byref(folder_id), 0, None, ctypes.byref(result_path))
     except (AttributeError, OSError) as exc:
@@ -329,12 +340,12 @@ def validate_mitmproxy_installation() -> str:
     except importlib.metadata.PackageNotFoundError:
         raise RuntimeError(
             f"mitmproxy {MITMPROXY_VERSION} is required. Install it with: "
-            f"py -3.14 -m pip install mitmproxy=={MITMPROXY_VERSION}"
+            f"py -3.15 -m pip install mitmproxy=={MITMPROXY_VERSION}"
         ) from None
     if version != MITMPROXY_VERSION:
         raise RuntimeError(
             f"mitmproxy {MITMPROXY_VERSION} is required for this Ninja Capture Tool build; found {version}. "
-            f"Install the expected version with: py -3.14 -m pip install mitmproxy=={MITMPROXY_VERSION}"
+            f"Install the expected version with: py -3.15 -m pip install mitmproxy=={MITMPROXY_VERSION}"
         )
     return version
 
@@ -379,7 +390,6 @@ def extended_windows_path(absolute: str) -> str:
         return "\\\\?\\UNC\\" + absolute[2:]
     return "\\\\?\\" + absolute
 
-
 def io_path(path: Path) -> Path:
     # Prefix even short traversal roots: descendants may cross MAX_PATH.
     if os.name == "nt" and not str(path).startswith("\\\\?\\"):
@@ -398,6 +408,8 @@ def display_path_text(value: object) -> str:
     return text
 
 def resolve_io_path(path: Path) -> Path:
+    if hasattr(os.path, "ALLOW_MISSING"):
+        return io_path(Path(os.path.realpath(io_path(path), strict=os.path.ALLOW_MISSING)))
     return io_path(io_path(path).resolve())
 
 def sha256_file(path: Path) -> str:
@@ -627,6 +639,40 @@ def format_bytes(size: int) -> str:
             return f"{value:.0f} {unit}" if unit == "B" else f"{value:.1f} {unit}"
         value /= 1024
     raise AssertionError("unreachable")
+
+def transfer_fields(path: str, *, size: int | None = None, status: int | str | None = None,
+                    detail: str | None = None) -> str:
+    fields = []
+    if size is not None:
+        fields.append(format_bytes(size))
+    if status is not None:
+        fields.append(str(status))
+    fields.append(display_path_text(path))
+    if detail:
+        fields.append(detail)
+    return " | ".join(fields)
+
+def console_text_width(text: str) -> int:
+    if text.isascii():
+        return len(text)
+    return sum(0 if unicodedata.combining(char) else 2 if unicodedata.east_asian_width(char) in {"W", "F"} else 1
+               for char in text)
+
+def fit_console_text(text: str, width: int, *, tail: bool = False) -> str:
+    if console_text_width(text) <= width:
+        return text
+    marker = "..." if width > 3 else ""
+    available = max(0, width - len(marker))
+    result = []
+    for char in reversed(text) if tail else text:
+        cells = console_text_width(char)
+        if cells > available:
+            break
+        result.append(char)
+        available -= cells
+    if tail:
+        return marker + "".join(reversed(result))
+    return "".join(result) + marker
 
 def atomic_write_json(path: Path, value: object) -> None:
     path = io_path(path)

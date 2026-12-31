@@ -1,6 +1,6 @@
-mitmproxy==12.2.3
+mitmproxy==12.3.2
 pysteam-client[client]==1.8.2
 pefile==2023.2.7
-capstone==5.0.1
-google-crc32c==1.9.0
-pycurl==7.48.0
+capstone==5.0.9
+google-crc32c==1.9.1
+pycurl==7.49.1

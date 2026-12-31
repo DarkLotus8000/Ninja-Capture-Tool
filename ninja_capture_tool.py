@@ -47,7 +47,6 @@ from update import (
 )
 from instance_lock import CaptureBusyError, another_capture_is_active, capture_lock
 _CONSOLE_HANDLER = None
-_LOCAL_CAPTURE_RUNTIME_REQUIRED_FILES = ("windows-redirector.exe", "WinDivert.dll", "WinDivert64.sys")
 
 def _is_windivert_prior_unload_error(exc: BaseException) -> bool:
     current: BaseException | None = exc
@@ -90,7 +89,7 @@ def _local_capture_runtime_sources(executable: Path) -> tuple[Path, ...]:
     source_dir = executable.parent
     by_name = {path.name.casefold(): path for path in source_dir.iterdir() if path.is_file()}
     sources: list[Path] = []
-    for name in _LOCAL_CAPTURE_RUNTIME_REQUIRED_FILES:
+    for name in ("windows-redirector.exe", "WinDivert.dll", "WinDivert64.sys"):
         path = by_name.get(name.casefold())
         if path is None:
             raise RuntimeError(f"mitmproxy-windows Local Capture runtime is missing {name} next to {executable.name}.")
@@ -230,48 +229,7 @@ def prepare_windows_local_capture_runtime() -> Path | None:
     _cleanup_old_local_capture_runtimes(runtime_root, destination)
     return staged_executable
 
-def patch_mitmproxy_1223_quic_host_filter() -> bool:
-    if MITMPROXY_VERSION != "12.2.3":
-        return True
-    try:
-        from mitmproxy.addons import next_layer as mitm_next_layer
-    except ImportError:
-        return False
-
-    current = mitm_next_layer.NextLayer._get_client_hello
-    if getattr(current, "_nct_quic_host_filter_fix", False):
-        return True
-
-    def fixed_get_client_hello(context, data_client: bytes):
-        if context.client.transport_protocol != "udp":
-            return current(context, data_client)
-        if mitm_next_layer._starts_like_quic(data_client, context.server.address):
-            try:
-                client_hello = mitm_next_layer.quic_parse_client_hello_from_datagrams([data_client])
-            except ValueError:
-                pass
-            else:
-                if client_hello is None:
-                    raise mitm_next_layer.NeedsMoreData
-                return client_hello
-        if mitm_next_layer.starts_like_dtls_record(data_client):
-            try:
-                client_hello = mitm_next_layer.dtls_parse_client_hello(data_client)
-            except ValueError:
-                pass
-            else:
-                if client_hello is None:
-                    raise mitm_next_layer.NeedsMoreData
-                return client_hello
-        return None
-
-    fixed_get_client_hello._nct_quic_host_filter_fix = True
-    mitm_next_layer.NextLayer._get_client_hello = staticmethod(fixed_get_client_hello)
-    return True
-
-def patch_mitmproxy_1223_local_process_metadata() -> bool:
-    if MITMPROXY_VERSION != "12.2.3":
-        return True
+def patch_mitmproxy_local_process_metadata() -> bool:
     try:
         from mitmproxy.proxy import server as mitm_server
     except ImportError:
@@ -316,17 +274,14 @@ async def run_proxy_worker(
         from mitmproxy.tools.dump import DumpMaster
     except ImportError as exc:
         raise RuntimeError(
-            "mitmproxy is not installed. Install the source dependency with: py -3.14 -m pip install -r requirements.txt"
+            "mitmproxy is not installed. Install the source dependency with: py -3.15 -m pip install -r requirements.txt"
         ) from exc
 
-    quic_host_filter_ready = patch_mitmproxy_1223_quic_host_filter()
     global_debug = debug == "global"
-    if local_mode:
-        patch_mitmproxy_1223_local_process_metadata()
+    if local_mode and not patch_mitmproxy_local_process_metadata():
+        raise RuntimeError("Could not enable Local Capture process metadata.")
     if global_debug and mode != "local":
         raise RuntimeError("Global debug requires unrestricted Local Capture mode.")
-    if global_debug and not quic_host_filter_ready:
-        raise RuntimeError("Could not activate the mitmproxy QUIC passthrough compatibility fix required by Global debug.")
     mitmproxy_conf_dir = mitmproxy_conf_directory()
     mitmproxy_conf_dir.mkdir(parents=True, exist_ok=True)
     kwargs: dict[str, object] = {
@@ -544,15 +499,12 @@ def install_termination_handlers(session: CaptureSession) -> None:
         raise ctypes.WinError()
     _CONSOLE_HANDLER = handler
 
-_STARTUP_CONFIG_POLL_SECONDS = 0.1
-_STARTUP_CONFIG_DEBOUNCE_SECONDS = 0.5
-
 def _load_startup_config_and_options(
     args: argparse.Namespace,
     *,
     path: Path = nct_config.CONFIG_FILE,
-    poll_seconds: float = _STARTUP_CONFIG_POLL_SECONDS,
-    debounce_seconds: float = _STARTUP_CONFIG_DEBOUNCE_SECONDS,
+    poll_seconds: float = 0.1,
+    debounce_seconds: float = 0.5,
 ) -> tuple[dict[str, object], str, dict[str, object]]:
     """Wait for a broken config.json to become valid during an interactive capture launch."""
     wait_for_runtime_resolution = not nct_config.runtime_locked_config_keys(args)
@@ -644,6 +596,22 @@ def main(argv: list[str] | None = None) -> int:
     steam_worker_result = check_steam.handle_steam_query_worker_request(actual_argv)
     if steam_worker_result is not None:
         return steam_worker_result
+    # Workers have redirected output and must not change their parent's console.
+    if "--proxy-worker" in actual_argv or actual_argv[:1] == [UPDATE_INSTALLER_ARGUMENT]:
+        return _run_main(actual_argv)
+    try:
+        with nct_runtime.suspend_console_quick_edit():
+            return _run_main(actual_argv)
+    except nct_runtime.ConsoleQuickEditError as exc:
+        print_error(exc)
+        return 1
+
+def _cleanup_capture_at_exit(session: CaptureSession) -> None:
+    if not session.cleaned_up:
+        with nct_runtime.suspend_console_quick_edit():
+            session.cleanup()
+
+def _run_main(actual_argv: list[str]) -> int:
     invoked_from_elevation_task = False
     elevation_request_id: str | None = None
     elevation_acknowledged = False
@@ -728,9 +696,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(actual_argv)
     if nct_config.validate_patch_arguments(parser, args):
         nct_runtime.show_console_window()
+        nct_runtime.set_console_title("launcherless" if args.launcherless else "repair")
         from patch_workflow import run_patch_command
         try:
-            with capture_lock(), nct_runtime.suspend_console_quick_edit():
+            with capture_lock():
                 return run_patch_command(args)
         except KeyboardInterrupt:
             print_warning("Interrupted by user.")
@@ -859,49 +828,44 @@ def main(argv: list[str] | None = None) -> int:
                 nct_runtime.show_console_window()
                 session = None
                 try:
-                    # Classic Windows QuickEdit can pause any synchronous console write. Suspend
-                    # it from the moment the capture console becomes visible until the worker is
-                    # fully ready, then restore the user's exact original console mode. Once the
-                    # worker is active, its output is already decoupled from console rendering.
-                    with nct_runtime.suspend_console_quick_edit():
-                        duplicate_count, cleaned_config_signature = nct_config.clean_duplicate_config_processes(
-                            nct_config.CONFIG_FILE,
-                            expected_signature=startup_config_signature,
-                        )
-                        if cleaned_config_signature is not None:
-                            startup_config_signature = cleaned_config_signature
-                        if duplicate_count:
-                            print_console("")
-                        nct_runtime.set_console_title(mode)
-                        nct_runtime.ensure_local_capture_compatible(options)
-                        update_result = handle_automatic_update(
-                            args, actual_argv, bool(config["auto_update"])
-                        )
-                        if update_result is not None:
-                            return update_result
+                    duplicate_count, cleaned_config_signature = nct_config.clean_duplicate_config_processes(
+                        nct_config.CONFIG_FILE,
+                        expected_signature=startup_config_signature,
+                    )
+                    if cleaned_config_signature is not None:
+                        startup_config_signature = cleaned_config_signature
+                    if duplicate_count:
+                        print_console("")
+                    nct_runtime.set_console_title(mode)
+                    nct_runtime.ensure_local_capture_compatible(options)
+                    update_result = handle_automatic_update(
+                        args, actual_argv, bool(config["auto_update"])
+                    )
+                    if update_result is not None:
+                        return update_result
 
-                        if args.steam_base is not None:
-                            from patch_workflow import validate_capture_completion
-                            metadata_root = options["output_path"].parent if options["output_path"] is not None else options["output_root"]
-                            validate_capture_completion(args, metadata_root)
+                    if args.steam_base is not None:
+                        from patch_workflow import validate_capture_completion
+                        metadata_root = options["output_path"].parent if options["output_path"] is not None else options["output_root"]
+                        validate_capture_completion(args, metadata_root)
 
-                        validate_mitmproxy_installation()
-                        validate_windows_capture_package()
+                    validate_mitmproxy_installation()
+                    validate_windows_capture_package()
 
-                        setup_messages = list(task_setup_messages)
-                        if task_installed_now:
-                            setup_messages.insert(0, "Elevation task installed successfully.")
-                        session = CaptureSession(
-                            options,
-                            setup_messages or None,
-                        )
-                        session.enable_config_reload(
-                            args,
-                            initial_signature=startup_config_signature,
-                        )
-                        atexit.register(session.cleanup)
-                        install_termination_handlers(session)
-                        session.start()
+                    setup_messages = list(task_setup_messages)
+                    if task_installed_now:
+                        setup_messages.insert(0, "Elevation task installed successfully.")
+                    session = CaptureSession(
+                        options,
+                        setup_messages or None,
+                    )
+                    session.enable_config_reload(
+                        args,
+                        initial_signature=startup_config_signature,
+                    )
+                    atexit.register(_cleanup_capture_at_exit, session)
+                    install_termination_handlers(session)
+                    session.start()
                     session.wait()
                 except KeyboardInterrupt:
                     if session is None:
@@ -924,14 +888,14 @@ def main(argv: list[str] | None = None) -> int:
                         print_error("Capture cleanup did not finish; automatic patch completion was not started.")
                         return 1
                     from patch_workflow import complete_capture
+                    nct_runtime.set_console_title("repair")
                     # Capture's control handler consumes Ctrl+C. Restore normal interruption
                     # behavior for the one-shot completion after the proxy has stopped.
                     if _CONSOLE_HANDLER is not None:
                         ctypes.windll.kernel32.SetConsoleCtrlHandler(_CONSOLE_HANDLER, False)
                     signal.signal(signal.SIGINT, signal.default_int_handler)
                     try:
-                        with nct_runtime.suspend_console_quick_edit():
-                            return complete_capture(args, session.session_root)
+                        return complete_capture(args, session.session_root)
                     except KeyboardInterrupt:
                         print_warning("Patch completion interrupted by user.")
                         return 130

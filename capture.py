@@ -34,9 +34,11 @@ from common import (
     validate_windows_path_component,
     validate_windows_full_path,
     is_windows_reserved_device_name,
+    transfer_fields,
 )
 
 from cache import (
+    CDN_USER_AGENT,
     H_CACHE_MAX_RESPONSE_BYTES,
     b_cache_manifest_identity,
     canonical_cdn_object_path,
@@ -52,11 +54,6 @@ MANIFEST_FLUSH_INTERVAL_SECONDS = 0.75
 SAVING_PROGRESS_REPORT_INTERVAL_SECONDS = 0.25
 SAVING_PROGRESS_DISPLAY_DELAY_SECONDS = 0.5
 SAVING_PROGRESS_SPEED_WINDOW_SECONDS = 1.5
-MANUAL_H_CACHE_USER_AGENT = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) "
-    "Chrome/151.0.0.0 Safari/537.36"
-)
 
 class CaptureDrainRequested(RuntimeError):
     pass
@@ -1000,7 +997,7 @@ class CaptureStore:
                 source_url,
                 headers={
                     "Accept-Encoding": "identity",
-                    "User-Agent": MANUAL_H_CACHE_USER_AGENT,
+                    "User-Agent": CDN_USER_AGENT,
                 },
             )
             with opener.open(request, timeout=10) as response:
@@ -2046,8 +2043,7 @@ class CaptureStore:
     @staticmethod
     def _writer_log_fields(writer: "CaptureWriter") -> str:
         display_status = writer.status if writer.status is not None else writer.display_status
-        status = f" | {display_status}" if display_status is not None else ""
-        return f"{format_bytes(writer.size)}{status} | {writer.url_path}"
+        return transfer_fields(writer.url_path, size=writer.size, status=display_status)
 
     @staticmethod
     def _writer_log_provenance(writer: "CaptureWriter") -> str | None:

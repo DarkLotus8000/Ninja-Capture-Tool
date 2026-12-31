@@ -56,7 +56,8 @@ class SessionLogger:
         if self._progress_width <= 0:
             return
         try:
-            sys.stdout.write("\r" + (" " * self._progress_width) + "\r")
+            width = max(0, shutil.get_terminal_size((120, 24)).columns - 1)
+            sys.stdout.write("\r" + (" " * min(self._progress_width, width)) + "\r")
             sys.stdout.flush()
         except (OSError, ValueError):
             pass
@@ -73,28 +74,22 @@ class SessionLogger:
             except OSError:
                 width = 119
             display_message = message
-            if len(display_message) > width:
-                separator = " | "
-                if separator in display_message:
-                    prefix, path = display_message.rsplit(separator, 1)
-                    available = width - len(prefix) - len(separator)
-                    if available >= 4:
-                        display_message = prefix + separator + "..." + path[-(available - 3):]
-                if len(display_message) > width:
-                    display_message = (
-                        display_message[:width]
-                        if width <= 3
-                        else display_message[: width - 3] + "..."
-                    )
+            if common.console_text_width(display_message) > width and " | " in display_message:
+                prefix, path = display_message.rsplit(" | ", 1)
+                available = width - common.console_text_width(prefix) - 3
+                if available >= 4:
+                    display_message = prefix + " | " + common.fit_console_text(path, available, tail=True)
+            display_message = common.fit_console_text(display_message, width)
             styled = common.style_console_text(display_message, sys.stdout, status_tokens=True)
-            padding = max(0, self._progress_width - len(display_message))
+            visible_width = common.console_text_width(display_message)
+            padding = min(max(0, self._progress_width - visible_width), width - visible_width)
             try:
-                sys.stdout.write("\r" + styled + (" " * padding))
+                sys.stdout.write("\r" + styled + (" " * padding) + ("\b" * padding))
                 sys.stdout.flush()
             except (OSError, ValueError):
                 self._progress_width = 0
                 return
-            self._progress_width = len(display_message)
+            self._progress_width = visible_width
 
     def clear_progress(self) -> None:
         with self.console_lock:

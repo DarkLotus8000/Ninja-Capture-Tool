@@ -761,7 +761,6 @@ def steam_manifest_with_cache_fallback(
 _PC_PATCH_PATH = re.compile(r"/(?:en/)?patch-notes/pc/([0-9]+(?:-[0-9]+){1,3})/?$")
 _PATCH_TITLE_VERSION = re.compile(r"(?<![\d.])([0-9]+(?:\.[0-9]+){1,3})(?:\s*\+\s*[0-9]+(?:\.[0-9]+){1,3})*")
 
-
 def _version_from_patch_title(base: tuple[int, ...], title: str) -> tuple[int, ...]:
     # The slug can omit a fourth component, e.g. 44-1-4 for 44.1.4.1.
     # Combined hotfixes also use abbreviated suffixes, e.g. 45.0.5 + 5.1.
@@ -784,7 +783,6 @@ def _version_from_patch_title(base: tuple[int, ...], title: str) -> tuple[int, .
                     break
         return max(versions)
     return base
-
 
 class _PCPatchNotesParser(HTMLParser):
     def __init__(self):
@@ -823,7 +821,6 @@ class _PCPatchNotesParser(HTMLParser):
             self.base = None
             self.title.clear()
 
-
 def parse_warframe_patch_notes(html: str) -> str:
     parser = _PCPatchNotesParser()
     parser.feed(html)
@@ -831,7 +828,6 @@ def parse_warframe_patch_notes(html: str) -> str:
     if not parser.versions:
         raise RuntimeError("no PC patch versions found on the official patch notes index")
     return ".".join(map(str, max(parser.versions)))
-
 
 def fetch_current_warframe_version(timeout: float = 30.0) -> str:
     from common import VERSION

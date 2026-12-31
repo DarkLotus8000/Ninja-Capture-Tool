@@ -57,11 +57,11 @@ FALLBACK_LICENSE_FILES = {
 }
 VERSIONED_FALLBACK_LICENSE_FILES = {
     ("gevent-eventemitter", "2.1"): LICENSES_DIR / "gevent_eventemitter_LICENSE.txt",
-    ("mitmproxy-rs", "0.12.11"): LICENSES_DIR / "mitmproxy_rs_LICENSE.txt",
+    ("mitmproxy-rs", "0.12.16"): LICENSES_DIR / "mitmproxy_rs_LICENSE.txt",
     ("publicsuffix2", "2.20191221"): LICENSES_DIR / "publicsuffix2_LICENSE.txt",
 }
 NCT_LICENSE_RELEASE_NAME = Path(NCT_LICENSE_RELEASE_FILE).name
-MIN_PYINSTALLER_VERSION = Version("6.22.1")
+MIN_PYINSTALLER_VERSION = Version("6.22.3")
 _ACTIVE_BUILD_PROCESS: subprocess.Popen | None = None
 KNOWN_RUNTIME_LOCK_FILES = {
     "data/.update.lock",
@@ -222,7 +222,7 @@ def create_release_readme(markdown: str) -> str:
         if line.startswith("```"):
             in_code = not in_code
             continue
-        if line == "When running from source, use `py -3.14 ninja_capture_tool.py` instead.":
+        if line == "When running from source, use `py -3.15 ninja_capture_tool.py` instead.":
             continue
         if line.startswith("# "):
             heading = clean_markdown_inline(line[2:])
@@ -298,8 +298,8 @@ def validate_environment() -> None:
         raise RuntimeError("Releases must be built on Windows.")
     if struct.calcsize("P") != 8:
         raise RuntimeError("A 64-bit Python installation is required to build the Windows x64 release.")
-    if sys.version_info[:2] != (3, 14):
-        raise RuntimeError("Python 3.14 is required to build releases. Run: py -3.14 build_release.py")
+    if sys.version_info[:2] != (3, 15) or sys.version_info[:3] < (3, 15, 3) or sys.version_info.releaselevel != "final":
+        raise RuntimeError("Python 3.15.3 or a newer stable 3.15 release is required to build releases. Run: py -3.15 build_release.py")
     validate_source_tree_cleanliness()
 
     missing = [ROOT / name for name in RELEASE_SOURCE_FILES if not (ROOT / name).is_file()]
@@ -312,18 +312,18 @@ def validate_environment() -> None:
     try:
         steam_client_version = importlib.metadata.version("pysteam-client")
     except importlib.metadata.PackageNotFoundError:
-        raise RuntimeError(f"pysteam-client[client] {STEAM_CLIENT_VERSION} is required. Run: py -3.14 -m pip install -r requirements.txt") from None
+        raise RuntimeError(f"pysteam-client[client] {STEAM_CLIENT_VERSION} is required. Run: py -3.15 -m pip install -r requirements.txt") from None
     if steam_client_version != STEAM_CLIENT_VERSION:
         raise RuntimeError(f"pysteam-client {STEAM_CLIENT_VERSION} is required. Installed version: {steam_client_version}")
 
     try:
         pyinstaller_version = Version(importlib.metadata.version("pyinstaller"))
     except importlib.metadata.PackageNotFoundError:
-        raise RuntimeError("PyInstaller is not installed for Python 3.14. Run: py -3.14 -m pip install pyinstaller") from None
+        raise RuntimeError("PyInstaller is not installed for Python 3.15. Run: py -3.15 -m pip install pyinstaller") from None
     except InvalidVersion as exc:
         raise RuntimeError(f"Could not parse the installed PyInstaller version: {exc}") from exc
-    if pyinstaller_version < MIN_PYINSTALLER_VERSION:
-        raise RuntimeError(f"PyInstaller {MIN_PYINSTALLER_VERSION} or newer is required for Python 3.14. Installed version: {pyinstaller_version}")
+    if pyinstaller_version < MIN_PYINSTALLER_VERSION or pyinstaller_version.is_prerelease:
+        raise RuntimeError(f"PyInstaller {MIN_PYINSTALLER_VERSION} or newer is required for Python 3.15. Installed version: {pyinstaller_version}")
 
 def remove_release_temp() -> None:
     for attempt in range(20):
