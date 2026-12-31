@@ -27,7 +27,7 @@ from dataclasses import dataclass
 from importlib.metadata import PackageNotFoundError, version as package_version
 from itertools import groupby
 from pathlib import Path, PurePosixPath
-from typing import BinaryIO, Iterable
+from typing import BinaryIO, Callable, Iterable, NamedTuple
 
 try:
     import google_crc32c as _google_crc32c  # type: ignore
@@ -3366,8 +3366,7 @@ TOC_MAGIC = 0x1867C64E
 TOC_VERSIONS = {16, 20}
 TOC_ENTRY = struct.Struct("<qqiiii64s")
 
-@dataclass(frozen=True, slots=True)
-class CacheEntry:
+class CacheEntry(NamedTuple):
     cache_path: Path
     logical_path: str
     offset: int
@@ -3401,14 +3400,14 @@ def _decode_toc_name(raw: bytes) -> str:
     except UnicodeDecodeError:
         return raw.decode("latin-1")
 
-def iter_toc_entries(toc_path: Path):
+def iter_toc_entries(toc_path: Path, *, matches: Callable[[str], bool] | None = None):
     try:
         data = toc_path.read_bytes()
     except OSError as exc:
         raise RepairError(f"Could not read {toc_path}: {exc}") from exc
-    yield from _iter_toc_entries(toc_path, data)
+    return _iter_toc_entries(toc_path, data, matches=matches)
 
-def _iter_toc_entries(toc_path: Path, data: bytes):
+def _iter_toc_entries(toc_path: Path, data: bytes, *, matches: Callable[[str], bool] | None = None):
     if len(data) < 8 or (len(data) - 8) % TOC_ENTRY.size != 0:
         raise RepairError(f"Unexpected TOC size: {toc_path}")
 
@@ -3425,13 +3424,13 @@ def _iter_toc_entries(toc_path: Path, data: bytes):
     directory_records: list[tuple[int, str]] = [(0, "")]
     # Inspect only the offset in the first pass; avoid unpacking and allocating
     # every file name and record twice for large, mostly-file TOCs.
-    read_offset = struct.Struct("<q").unpack_from
+    offsets = struct.Struct(f"<q{TOC_ENTRY.size - 8}x").iter_unpack(records)
     unpack = TOC_ENTRY.unpack_from
-    for offset in range(0, len(records), TOC_ENTRY.size):
-        if offset % (TOC_ENTRY.size * 4096) == 0:
+    for index, (cache_offset,) in enumerate(offsets):
+        if index % 4096 == 0:
             _check_cancelled()
-        if read_offset(records, offset)[0] == -1:
-            _, _, _, _, _, parent_index, raw_name = unpack(records, offset)
+        if cache_offset == -1:
+            _, _, _, _, _, parent_index, raw_name = unpack(records, index * TOC_ENTRY.size)
             name = _decode_toc_name(raw_name)
             if not name:
                 raise RepairError(f"Empty directory name in {toc_path.name}")
@@ -3498,13 +3497,12 @@ def _iter_toc_entries(toc_path: Path, data: bytes):
                 f"in {toc_path.name}"
             )
 
-        yield CacheEntry(
-            cache_path=cache_path,
-            logical_path=logical_path,
-            offset=cache_offset,
-            compressed_len=compressed_len,
-            length=length,
-        )
+        # Validate even unrelated records and preserve progress counts without
+        # allocating an entry for every file in the Steam base.
+        if matches is not None and not matches(logical_path):
+            yield None
+        else:
+            yield CacheEntry(cache_path, logical_path, cache_offset, compressed_len, length)
 
 def find_cache_windows_dir(target_root: Path) -> Path | None:
     direct = target_root / "Cache.Windows"
@@ -3866,10 +3864,10 @@ class BaseHeaderCache:
                 if namespace not in target_namespaces:
                     continue
                 try:
-                    for entry in iter_toc_entries(toc_path):
+                    for entry in iter_toc_entries(toc_path, matches=lambda path: (namespace, path) in target_keys):
                         scanned_entries += 1
-                        key = (namespace, entry.logical_path)
-                        if key in target_keys:
+                        if entry is not None:
+                            key = (namespace, entry.logical_path)
                             previous = self.entries.setdefault(key, entry)
                             if previous is not entry:
                                 if isinstance(previous, list):
@@ -3910,9 +3908,9 @@ class BaseHeaderCache:
             scanned = 0
             if data is not None:
                 try:
-                    for entry in _iter_toc_entries(path, data):
+                    for entry in _iter_toc_entries(path, data, matches=lambda name: (namespace, name) in target_keys):
                         scanned += 1
-                        if (namespace, entry.logical_path) in target_keys:
+                        if entry is not None:
                             matches.append(entry)
                 except RepairError as exc:
                     error = str(exc)
@@ -4320,9 +4318,9 @@ def extract_packages_from_cache(root: Path, oodle: Oodle) -> tuple[CacheEntry, b
         for toc in tocs:
             if _cache_namespace_from_package(toc.name[2:-4]) != "0":
                 continue
-            for entry in iter_toc_entries(toc):
+            for entry in iter_toc_entries(toc, matches=lambda path: path.casefold() == "/packages.bin"):
                 scanned += 1
-                if entry.logical_path.casefold() == "/packages.bin":
+                if entry is not None:
                     matches.append(entry)
                 if scanned % 2048 == 0:
                     progress.update(scanned, detail=toc.name)

@@ -1264,7 +1264,7 @@ class CaptureStore:
 
     def _write_manifest_locked(self) -> bool:
         try:
-            atomic_write_json(self.manifest_path, self.manifest)
+            atomic_write_json(self.manifest_path, self.manifest, compact=True)
         except OSError as exc:
             self._metadata_dirty = True
             self.manifest["metadata_write_errors"] = int(self.manifest.get("metadata_write_errors", 0)) + 1

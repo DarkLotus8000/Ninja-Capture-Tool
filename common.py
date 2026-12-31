@@ -673,13 +673,17 @@ def fit_console_text(text: str, width: int, *, tail: bool = False) -> str:
         return marker + "".join(reversed(result))
     return "".join(result) + marker
 
-def atomic_write_json(path: Path, value: object) -> None:
+def atomic_write_json(path: Path, value: object, *, compact: bool = False) -> None:
     path = io_path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     with _ATOMIC_JSON_WRITE_LOCK:
         temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
         try:
-            temporary.write_text(json.dumps(value, indent=4, ensure_ascii=False) + "\n", encoding="utf-8")
+            if compact:
+                payload = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+            else:
+                payload = json.dumps(value, indent=4, ensure_ascii=False)
+            temporary.write_text(payload + "\n", encoding="utf-8")
             os.replace(temporary, path)
         finally:
             cleanup_temporary_file(temporary)

@@ -281,6 +281,21 @@ class CaptureTests(NctTestBase):
             self.assertTrue(session.config_rejected_signature_set)
             self.assertEqual(session.config_rejected_signature, nct_config.config_file_signature(path))
 
+    def test_compact_capture_checkpoint_round_trips_into_readable_final_manifest(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            session = self.make_session(Path(tmp))
+            path = self.manifest_path_for(session)
+            store = capture.CaptureStore(session, path)
+            store.files["Lotus/Über.bin"] = {"size": 42, "sha256": "a" * 64}
+            store.manifest["captured_files"] = 1
+            self.assertTrue(store._persist_manifest(force=True))
+            checkpoint = path.read_text(encoding="utf-8")
+            self.assertEqual(len(checkpoint.splitlines()), 1)
+            self.assertEqual(common.read_json_object(path), store.manifest)
+            final = capture.finalize_session_manifest(session, "completed", path)
+            self.assertEqual(final["files"], store.files)
+            self.assertIn('\n    "files":', path.read_text(encoding="utf-8"))
+
     def test_running_capture_batches_manifest_writes_and_periodically_flushes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             session = self.make_session(Path(tmp))

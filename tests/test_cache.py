@@ -492,6 +492,22 @@ class BaseComparisonTests(unittest.TestCase):
             self.assertEqual([call.args[0].offset for call in read.call_args_list], [0, 16])
             self.assertIsNone(base._stream)
 
+    def test_base_scan_allocates_only_matches_but_validates_unrelated_records(self):
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
+            root = Path(tmp)
+            data = struct.pack("<II", repair.TOC_MAGIC, 20)
+            data += repair.TOC_ENTRY.pack(0, 1, 16, 16, 0, 0, b"Other")
+            data += repair.TOC_ENTRY.pack(16, 1, 16, 16, 0, 0, b"Wanted")
+            data += repair.TOC_ENTRY.pack(-2, 1, 16, 16, 0, 0, b"Invalid")
+            (root / "H.Misc.toc").write_bytes(data)
+            (root / "H.Other.toc").write_bytes(data[:8 + repair.TOC_ENTRY.size])
+            for workers in (1, 2):
+                with self.subTest(workers=workers), patch.object(repair, "CacheEntry", wraps=repair.CacheEntry) as create:
+                    base = repair.BaseHeaderCache(root, {("0", "/Wanted")}, object(), workers=workers)
+                    create.assert_called_once()
+                    self.assertEqual(base.entries[("0", "/Wanted")].offset, 16)
+                    self.assertIn("negative cache offset", base.scan_errors["0"][0])
+
     def test_parallel_base_matches_serial_across_batches_and_tocs(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
