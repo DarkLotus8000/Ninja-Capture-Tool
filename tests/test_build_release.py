@@ -777,7 +777,9 @@ class BuildReleaseTests(NctTestBase):
         self.assertIn(("--collect-all", "mitmproxy_rs"), pairs)
         self.assertIn(("--collect-all", "mitmproxy_windows"), pairs)
         self.assertIn(("--recursive-copy-metadata", "mitmproxy"), pairs)
-        self.assertIn(("--collect-all", "steam"), pairs)
+        self.assertNotIn(("--collect-all", "steam"), pairs)
+        self.assertIn(("--collect-all", "websockets"), pairs)
+        self.assertIn(("--copy-metadata", "protobuf"), pairs)
         self.assertIn(("--recursive-copy-metadata", "pysteam-client"), pairs)
         self.assertIn(("--log-level", "WARN"), pairs)
         self.assertIn(("--manifest", "app.manifest"), pairs)
@@ -837,7 +839,6 @@ class BuildReleaseTests(NctTestBase):
             "python": build_release.LICENSES_DIR / "Python_LICENSE.txt",
         }
         versioned_expected = {
-            ("gevent-eventemitter", "2.1"): build_release.LICENSES_DIR / "gevent_eventemitter_LICENSE.txt",
             ("mitmproxy-rs", "0.12.16"): build_release.LICENSES_DIR / "mitmproxy_rs_LICENSE.txt",
             ("publicsuffix2", "2.20191221"): build_release.LICENSES_DIR / "publicsuffix2_LICENSE.txt",
         }
@@ -885,36 +886,6 @@ class BuildReleaseTests(NctTestBase):
             )
             self.assertFalse(any(path.is_dir() for path in licenses.iterdir()))
             self.assertTrue(all(path.suffix.casefold() == ".txt" for path in licenses.iterdir()))
-
-    def test_license_collection_uses_gevent_eventemitter_fallback(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            stage = root / "stage"
-            stage.mkdir()
-            python_license = root / "PYTHON_LICENSE.txt"
-            python_license.write_text("python license", encoding="utf-8")
-
-            distribution = mock.Mock()
-            distribution.metadata = {"Name": "gevent-eventemitter"}
-            distribution.version = "2.1"
-            distribution.files = []
-
-            with (
-                mock.patch.object(build_release, "find_python_license", return_value=python_license),
-                mock.patch.object(build_release, "dependency_closure", return_value=[distribution]),
-            ):
-                build_release.collect_third_party_licenses(stage)
-
-            fallback_copy = (
-                stage
-                / "data"
-                / "licenses"
-                / "gevent-eventemitter-2.1-gevent_eventemitter_LICENSE.txt"
-            )
-            self.assertEqual(
-                fallback_copy.read_bytes(),
-                build_release.VERSIONED_FALLBACK_LICENSE_FILES[("gevent-eventemitter", "2.1")].read_bytes(),
-            )
 
     def test_runtime_license_dedup_removes_only_exact_preserved_license_files(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1141,7 +1112,7 @@ class BuildReleaseTests(NctTestBase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             stage = self.make_release_stage(root)
-            for name in ("INSTALL_REQUIREMENTS.BAT", "requirements-build.txt"):
+            for name in ("INSTALL_REQUIREMENTS.BAT", "requirements-build.txt", "AGENTS.md", "CLAUDE.md"):
                 path = stage / common.FROZEN_RUNTIME_DIR_NAME / name
                 path.write_bytes(b"source only")
                 with self.assertRaisesRegex(RuntimeError, "Source-only build file"):

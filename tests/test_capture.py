@@ -2870,7 +2870,7 @@ class CaptureTests(NctTestBase):
         session.steam_tracking_state_loaded = True
         _, messages = session._apply_current_steam_manifest_result(
             None,
-            f"pysteam-client[client] {common.STEAM_CLIENT_VERSION} is required for live Steam manifest queries",
+            "Steam client dependency missing: No module named 'steam'",
             announce_current=True,
             content_update=False,
         )
@@ -3212,12 +3212,14 @@ class CaptureTests(NctTestBase):
             lines,
             [
                 f"mitmproxy=={common.MITMPROXY_VERSION}",
-                f"pysteam-client[client]=={common.STEAM_CLIENT_VERSION}",
+                "pysteam-client==1.8.2",
                 "pefile==2023.2.7",
                 "capstone==5.0.9",
                 "google-crc32c==1.9.1",
                 "pycurl==7.49.1",
-                "wsproto==1.3.2",
+                "protobuf==6.33.6",
+                "websockets==17.4",
+                "vdf==3.4",
             ],
         )
 
@@ -3227,13 +3229,6 @@ class CaptureTests(NctTestBase):
             text = path.read_text(encoding="utf-8")
         self.assertIn('requestedExecutionLevel level="asInvoker" uiAccess="false"', text)
         self.assertIn("<longPathAware", text)
-
-    def test_gevent_eventemitter_fallback_is_version_specific(self) -> None:
-        distribution = mock.Mock()
-        distribution.metadata = {"Name": "gevent-eventemitter"}
-        distribution.version = "2.2"
-        distribution.files = []
-        self.assertEqual(build_release.fallback_license_files(distribution), [])
 
     def test_publicsuffix2_fallback_is_version_specific(self) -> None:
         distribution = mock.Mock()

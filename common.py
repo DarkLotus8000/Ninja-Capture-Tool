@@ -53,7 +53,6 @@ def parse_json(data: str | bytes):
     return json.loads(data, object_pairs_hook=_no_duplicate_keys, parse_constant=_reject_nonfinite_json)
 
 MITMPROXY_VERSION = "12.3.2"
-STEAM_CLIENT_VERSION = "1.8.2"
 TARGET_HOST = "content.warframe.com"
 ALLOW_HOSTS_REGEX = r"^content\.warframe\.com(?::\d+)?$"
 _WORKER_MESSAGE_PREFIX = "__NCT_WORKER__:"

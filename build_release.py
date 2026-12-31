@@ -52,7 +52,6 @@ FALLBACK_LICENSE_FILES = {
     "python": LICENSES_DIR / "Python_LICENSE.txt",
 }
 VERSIONED_FALLBACK_LICENSE_FILES = {
-    ("gevent-eventemitter", "2.1"): LICENSES_DIR / "gevent_eventemitter_LICENSE.txt",
     ("mitmproxy-rs", "0.12.16"): LICENSES_DIR / "mitmproxy_rs_LICENSE.txt",
     ("publicsuffix2", "2.20191221"): LICENSES_DIR / "publicsuffix2_LICENSE.txt",
 }
@@ -81,12 +80,10 @@ RELEASE_SOURCE_FILES = (
     "runtime.py",
     "session.py",
     "check_steam.py",
-    "steam_transport.py",
     "update.py",
     "windows_proxy.py",
     "data/favicon.ico",
     "data/licenses/Python_LICENSE.txt",
-    "data/licenses/gevent_eventemitter_LICENSE.txt",
     "data/licenses/mitmproxy_rs_LICENSE.txt",
     "data/licenses/publicsuffix2_LICENSE.txt",
     "requirements.txt",
@@ -560,10 +557,14 @@ def pyinstaller_command(
         "mitmproxy_windows",
         "--recursive-copy-metadata",
         "mitmproxy",
-        "--collect-all",
-        "steam",
         "--recursive-copy-metadata",
         "pysteam-client",
+        "--collect-all",
+        "websockets",
+        "--copy-metadata",
+        "websockets",
+        "--copy-metadata",
+        "protobuf",
         "--collect-all",
         "capstone",
         "--collect-all",
@@ -809,9 +810,8 @@ def collect_third_party_licenses(stage: Path) -> None:
 
     missing: list[str] = []
     distributions: dict[str, importlib.metadata.Distribution] = {}
-    for root_name in ("mitmproxy", "pysteam-client", "pefile", "capstone", "google-crc32c", "pycurl", "wsproto"):
-        extras = frozenset({"client"}) if root_name == "pysteam-client" else frozenset()
-        for distribution in dependency_closure(root_name, extras=extras):
+    for root_name in ("mitmproxy", "pysteam-client", "pefile", "capstone", "google-crc32c", "pycurl", "protobuf", "websockets", "vdf"):
+        for distribution in dependency_closure(root_name):
             key = normalized_distribution_name(distribution.metadata["Name"] or "")
             distributions.setdefault(key, distribution)
     for distribution in sorted(distributions.values(), key=lambda item: normalized_distribution_name(item.metadata["Name"] or "")):
@@ -864,7 +864,7 @@ def release_managed_file_hashes(stage: Path) -> dict[str, str]:
         if not path.is_file():
             continue
         relative = path.relative_to(stage).as_posix()
-        if path.name.casefold() in {"install_requirements.bat", "requirements-build.txt"}:
+        if path.name.casefold() in {"install_requirements.bat", "requirements-build.txt", "agents.md", "claude.md"}:
             raise RuntimeError(f"Source-only build file found in release staging: {relative}")
         if relative == RELEASE_MANIFEST_FILE or relative in PRESERVED_RELEASE_FILES:
             continue
