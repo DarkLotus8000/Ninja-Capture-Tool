@@ -2051,6 +2051,14 @@ class SessionTests(NctTestBase):
                 self.fail("Foreground work must not start with QuickEdit enabled.")
         kernel.CloseHandle.assert_called_once_with(123)
 
+    def test_atexit_cleanup_still_runs_when_quick_edit_cannot_be_disabled(self) -> None:
+        session = mock.Mock(cleaned_up=False)
+        with (mock.patch.object(nct_runtime, "suspend_console_quick_edit",
+                                side_effect=nct_runtime.ConsoleQuickEditError("mode inaccessible")),
+              mock.patch.object(nct, "print_warning")):
+            nct._cleanup_capture_at_exit(session)
+        session.cleanup.assert_called_once_with()
+
     def test_launcherless_keeps_quick_edit_disabled_through_work(self) -> None:
         import patch_workflow
         events = []

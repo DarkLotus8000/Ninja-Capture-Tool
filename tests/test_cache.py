@@ -3726,5 +3726,30 @@ class DownloadPlanningTests(unittest.TestCase):
             self.assertFalse(progress._visible)
         self.assertTrue(stream.getvalue().endswith("[Copied] OK | /0/test\n"))
 
+class PatchRuntimeValidationTests(unittest.TestCase):
+    def test_patch_runtime_validation_exercises_native_dependencies(self):
+        capstone = Mock(CS_ARCH_X86=1, CS_MODE_64=2)
+        decoder = capstone.Cs.return_value
+        decoder.disasm.return_value = iter([Mock(mnemonic="nop")])
+        pycurl = Mock()
+        oodle = Mock()
+        with (patch.object(repair, "_load_optional_type_dependencies", return_value=(None, capstone, None)),
+              patch.object(repair, "_require_pycurl", return_value=pycurl),
+              patch.object(repair, "_native_crc32c_available", return_value=True),
+              patch.object(repair, "crc32c", return_value=0xE3069283),
+              patch.object(repair, "Oodle", return_value=oodle)):
+            repair.validate_patch_runtime()
+            capstone.Cs.assert_called_once_with(1, 2)
+            decoder.disasm.assert_called_once_with(b"\x90", 0)
+            pycurl.Curl.return_value.close.assert_called_once_with()
+            oodle._load.assert_called_once_with()
+
+    def test_patch_runtime_validation_rejects_broken_decoder(self):
+        capstone = Mock()
+        capstone.Cs.return_value.disasm.return_value = iter([])
+        with (patch.object(repair, "_load_optional_type_dependencies", return_value=(None, capstone, None)),
+              self.assertRaisesRegex(repair.RepairError, "Capstone x64 decoding")):
+            repair.validate_patch_runtime()
+
 if __name__ == "__main__":
     unittest.main()

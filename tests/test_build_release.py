@@ -52,6 +52,60 @@ class BuildReleaseTests(NctTestBase):
         missing = sorted(expected - declared, key=str.casefold)
         self.assertEqual(missing, [], "Python release inputs missing from RELEASE_SOURCE_FILES:\n" + "\n".join(missing))
 
+    def test_requirements_installer_uses_pinned_runtime_and_build_dependencies(self) -> None:
+        root = build_release.ROOT
+        script = (root / "install_requirements.bat").read_text(encoding="ascii")
+        self.assertIn('py -3.15 -m pip install --upgrade -r "%~dp0requirements.txt" -r "%~dp0requirements-build.txt"', script)
+        self.assertIn("exit /b %errorlevel%", script)
+        self.assertEqual((root / "requirements-build.txt").read_text(encoding="ascii").splitlines(),
+                         ["packaging==26.4", "pyinstaller==6.22.3"])
+
+    def test_release_builder_reports_missing_packaging_without_import_failure(self) -> None:
+        with mock.patch.dict(sys.modules, {"packaging": None, "packaging.requirements": None}):
+            with self.assertRaisesRegex(RuntimeError, "packaging.*install_requirements.bat"):
+                build_release.validate_requirements()
+        result = subprocess.run([sys.executable, "-S", str(build_release.ROOT / "build_release.py"), "--help"],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Build the Ninja Capture Tool Windows release", result.stdout)
+
+    def test_release_environment_reports_all_missing_or_mismatched_requirements(self) -> None:
+        from packaging.requirements import Requirement
+
+        required = {}
+        for filename in ("requirements.txt", "requirements-build.txt"):
+            for line in (build_release.ROOT / filename).read_text(encoding="utf-8").splitlines():
+                requirement = Requirement(line)
+                required[requirement.name] = str(requirement.specifier).removeprefix("==")
+        with mock.patch.object(build_release.importlib.metadata, "version", side_effect=required.__getitem__):
+            build_release.validate_requirements()
+        required["capstone"] = "5.0.1"
+        required["pyinstaller"] = "6.22.3rc1"
+
+        def installed(name):
+            if name == "pycurl":
+                raise build_release.importlib.metadata.PackageNotFoundError(name)
+            return required[name]
+
+        with mock.patch.object(build_release.importlib.metadata, "version", side_effect=installed):
+            with self.assertRaises(RuntimeError) as error:
+                build_release.validate_requirements()
+            message = str(error.exception)
+            self.assertIn("install_requirements.bat", message)
+            self.assertIn("capstone==5.0.9: found 5.0.1", message)
+            self.assertIn("pycurl==7.49.1: not installed", message)
+            self.assertIn("pyinstaller==6.22.3: found 6.22.3rc1", message)
+
+    def test_release_cleanliness_skips_runtime_output_and_virtual_environments(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for directory in ("output", "TypeCache", "release", "release_temp", "temp", ".venv", "venv", "env"):
+                cache = root / directory / "__pycache__"
+                cache.mkdir(parents=True)
+                (cache / "sample.pyc").write_bytes(b"cache")
+            (root / "source.pyc").write_bytes(b"cache")
+            self.assertEqual(build_release.source_tree_artifacts(root), ["source.pyc"])
+
     def test_source_tree_cleanliness_detects_generated_artifacts_and_runtime_lock(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -913,6 +967,10 @@ class BuildReleaseTests(NctTestBase):
         self.assertTrue(readme.startswith(f"Ninja Capture Tool\n==================\nVersion {common.display_version()}\n"))
         self.assertNotIn("## ", readme)
         self.assertNotIn("Standalone Windows build", readme)
+        self.assertNotIn("Build a release", readme)
+        self.assertNotIn("Running from source", readme)
+        self.assertNotIn("install_requirements.bat", readme)
+        self.assertNotIn("build_release.py", readme)
 
     def test_release_assets_require_valid_sizes(self) -> None:
         for size in (None, -1, True, "123"):
@@ -1078,6 +1136,50 @@ class BuildReleaseTests(NctTestBase):
             project_source.write_text("# accidental project source\n", encoding="utf-8")
             with self.assertRaisesRegex(RuntimeError, "Unexpected release staging contents"):
                 build_release.validate_stage(stage)
+
+    def test_release_rejects_source_only_installers_even_inside_runtime(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stage = self.make_release_stage(root)
+            for name in ("INSTALL_REQUIREMENTS.BAT", "requirements-build.txt"):
+                path = stage / common.FROZEN_RUNTIME_DIR_NAME / name
+                path.write_bytes(b"source only")
+                with self.assertRaisesRegex(RuntimeError, "Source-only build file"):
+                    build_release.create_release_outputs(stage, root / "publication")
+                self.assertFalse((root / "publication").exists())
+                path.unlink()
+
+    def test_release_archive_validates_default_config_bytes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stage = self.make_release_stage(root)
+            archive = root / "modified.zip"
+            prefix = f"NinjaCaptureTool-v{common.VERSION}/"
+            with zipfile.ZipFile(archive, "w") as output:
+                for path in stage.rglob("*"):
+                    if path.is_file():
+                        relative = path.relative_to(stage).as_posix()
+                        output.writestr(prefix + relative, b"{}" if relative == "config.json" else path.read_bytes())
+            with self.assertRaisesRegex(RuntimeError, "hash mismatch: config.json"):
+                build_release.validate_release_archive(archive, stage)
+
+    def test_release_archive_detects_damaged_crc_without_second_pass(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stage = self.make_release_stage(root)
+            archive = root / "damaged.zip"
+            prefix = f"NinjaCaptureTool-v{common.VERSION}/"
+            with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_STORED) as output:
+                for path in stage.rglob("*"):
+                    if path.is_file():
+                        output.write(path, prefix + path.relative_to(stage).as_posix())
+            data = archive.read_bytes()
+            # This payload is unique in the synthetic archive.
+            data = data.replace(b"runtimePK", b"dAmagedPK", 1)
+            self.assertNotEqual(data, archive.read_bytes())
+            archive.write_bytes(data)
+            with self.assertRaisesRegex(RuntimeError, "CRC validation failed"):
+                build_release.validate_release_archive(archive, stage)
 
     def test_release_archive_validates_exact_members_and_manifest_hashes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

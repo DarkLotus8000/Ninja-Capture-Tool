@@ -1,0 +1,2 @@
+packaging==26.4
+pyinstaller==6.22.3

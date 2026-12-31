@@ -608,7 +608,11 @@ def main(argv: list[str] | None = None) -> int:
 
 def _cleanup_capture_at_exit(session: CaptureSession) -> None:
     if not session.cleaned_up:
-        with nct_runtime.suspend_console_quick_edit():
+        try:
+            with nct_runtime.suspend_console_quick_edit():
+                session.cleanup()
+        except nct_runtime.ConsoleQuickEditError as exc:
+            print_warning(exc)
             session.cleanup()
 
 def _run_main(actual_argv: list[str]) -> int:
@@ -672,8 +676,8 @@ def _run_main(actual_argv: list[str]) -> int:
     if smoke_test == "frozen-capture":
         try:
             if getattr(sys, "frozen", False):
-                from cache import validate_frozen_patch_runtime
-                validate_frozen_patch_runtime()
+                from cache import validate_patch_runtime
+                validate_patch_runtime()
             return capture.run_frozen_capture_smoke_test()
         except Exception as exc:
             print_error(f"Frozen capture smoke test failed: {exc}")

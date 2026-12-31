@@ -6592,10 +6592,14 @@ def bootstrap_launcherless(
     _print("[Launcherless] Verified target EXE, H.Cache, B.Cache and Packages.bin.")
     return LauncherlessMetadata(target, oodle, coverage, assets, tables, packages_index)
 
-def validate_frozen_patch_runtime() -> None:
-    """Fail release smoke testing if the native patch dependencies were omitted."""
-    _load_optional_type_dependencies()
-    _require_pycurl()
+def validate_patch_runtime() -> None:
+    """Check the patch dependencies before building and again in the frozen release."""
+    _, capstone, _ = _load_optional_type_dependencies()
+    decoder = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
+    instruction = next(decoder.disasm(b"\x90", 0), None)
+    if instruction is None or instruction.mnemonic != "nop":
+        raise RepairError("Capstone x64 decoding is not working.")
+    _require_pycurl().Curl().close()
     if not _native_crc32c_available() or crc32c(b"123456789") != 0xE3069283:
         raise RepairError("Native CRC32C runtime is missing or not working.")
     Oodle()._load()

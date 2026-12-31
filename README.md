@@ -9,8 +9,10 @@ Capture Warframe CDN responses for OpenWF. Can be used to make **Update Patches*
 
 May not work on other operating systems through Wine.
 
-```text
-py -3.15 -m pip install -r requirements.txt
+## Running from source
+
+```bat
+install_requirements.bat
 py -3.15 ninja_capture_tool.py
 ```
 
@@ -99,7 +101,7 @@ Completion options also apply after normal capture with `--steam-base`. `--index
 Set `VERSION` in `common.py`, then run:
 
 ```bat
-py -3.15 -m pip install pyinstaller
+install_requirements.bat
 py -3.15 build_release.py
 ```
 

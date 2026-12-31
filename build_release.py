@@ -20,9 +20,6 @@ from pathlib import Path
 # Keep the release builder itself from creating __pycache__ in the source tree.
 sys.dont_write_bytecode = True
 
-from packaging.requirements import Requirement
-from packaging.version import InvalidVersion, Version
-
 from common import (
     FileLockBusyError,
     FROZEN_RUNTIME_DIR_NAME,
@@ -31,7 +28,6 @@ from common import (
     RELEASE_BUILD_ENV,
     RELEASE_MANIFEST_FILE,
     RELEASE_MANIFEST_VERSION,
-    STEAM_CLIENT_VERSION,
     VERSION,
     capture_activity_lock_path,
     display_version,
@@ -61,7 +57,6 @@ VERSIONED_FALLBACK_LICENSE_FILES = {
     ("publicsuffix2", "2.20191221"): LICENSES_DIR / "publicsuffix2_LICENSE.txt",
 }
 NCT_LICENSE_RELEASE_NAME = Path(NCT_LICENSE_RELEASE_FILE).name
-MIN_PYINSTALLER_VERSION = Version("6.22.3")
 _ACTIVE_BUILD_PROCESS: subprocess.Popen | None = None
 KNOWN_RUNTIME_LOCK_FILES = {
     "data/.update.lock",
@@ -94,6 +89,7 @@ RELEASE_SOURCE_FILES = (
     "data/licenses/mitmproxy_rs_LICENSE.txt",
     "data/licenses/publicsuffix2_LICENSE.txt",
     "requirements.txt",
+    "requirements-build.txt",
     "tests/support.py",
     "tests/test_build_release.py",
     "tests/test_capture.py",
@@ -113,7 +109,9 @@ def source_tree_artifacts(root: Path = ROOT) -> list[str]:
     for current_root, directories, filenames in os.walk(root):
         current = Path(current_root)
         for directory in list(directories):
-            if directory == ".git":
+            if directory == ".git" or (current == root and directory.casefold() in {
+                "output", "typecache", "release", "release_temp", "temp", ".venv", "venv", "env",
+            }):
                 directories.remove(directory)
                 continue
             if directory in {".pytest_cache", ".mypy_cache", ".ruff_cache", "htmlcov", "__pycache__"}:
@@ -203,7 +201,7 @@ def create_release_readme(markdown: str) -> str:
     lines: list[str] = []
     in_code = False
     skip_section = False
-    skipped_sections = {"Running from source", "Standalone Windows build", "Tests", "Planned later work"}
+    skipped_sections = {"Running from source", "Build a release", "Standalone Windows build", "Tests", "Planned later work"}
 
     for line in markdown.splitlines():
         if line.startswith("## "):
@@ -293,6 +291,32 @@ def validate_ico(path: Path) -> None:
             f"ICO must contain exactly these resolutions: {', '.join(f'{size}x{size}' for size in ICO_SIZES)}: {path}"
         )
 
+def validate_requirements(root: Path = ROOT) -> None:
+    try:
+        from packaging.requirements import Requirement
+    except ImportError as exc:
+        raise RuntimeError("The packaging dependency is missing or unusable. Run install_requirements.bat.") from exc
+
+    problems = []
+    for filename in ("requirements.txt", "requirements-build.txt"):
+        for line in (root / filename).read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            requirement = Requirement(line)
+            if requirement.marker is not None and not requirement.marker.evaluate():
+                continue
+            try:
+                installed = importlib.metadata.version(requirement.name)
+            except importlib.metadata.PackageNotFoundError:
+                problems.append(f"{requirement}: not installed")
+                continue
+            if not requirement.specifier.contains(installed, prereleases=False):
+                problems.append(f"{requirement}: found {installed}")
+    if problems:
+        raise RuntimeError("Missing or incompatible dependencies. Run install_requirements.bat:\n"
+                           + "\n".join(f"- {problem}" for problem in problems))
+
 def validate_environment() -> None:
     if sys.platform != "win32":
         raise RuntimeError("Releases must be built on Windows.")
@@ -305,25 +329,13 @@ def validate_environment() -> None:
     missing = [ROOT / name for name in RELEASE_SOURCE_FILES if not (ROOT / name).is_file()]
     if missing:
         raise RuntimeError("Required source files are missing:\n" + "\n".join(f"- {path}" for path in missing))
+    validate_requirements(ROOT)
     load_config(ROOT / "config.json")
     validate_ico(FAVICON)
     validate_mitmproxy_installation()
     validate_windows_capture_package()
-    try:
-        steam_client_version = importlib.metadata.version("pysteam-client")
-    except importlib.metadata.PackageNotFoundError:
-        raise RuntimeError(f"pysteam-client[client] {STEAM_CLIENT_VERSION} is required. Run: py -3.15 -m pip install -r requirements.txt") from None
-    if steam_client_version != STEAM_CLIENT_VERSION:
-        raise RuntimeError(f"pysteam-client {STEAM_CLIENT_VERSION} is required. Installed version: {steam_client_version}")
-
-    try:
-        pyinstaller_version = Version(importlib.metadata.version("pyinstaller"))
-    except importlib.metadata.PackageNotFoundError:
-        raise RuntimeError("PyInstaller is not installed for Python 3.15. Run: py -3.15 -m pip install pyinstaller") from None
-    except InvalidVersion as exc:
-        raise RuntimeError(f"Could not parse the installed PyInstaller version: {exc}") from exc
-    if pyinstaller_version < MIN_PYINSTALLER_VERSION or pyinstaller_version.is_prerelease:
-        raise RuntimeError(f"PyInstaller {MIN_PYINSTALLER_VERSION} or newer is required for Python 3.15. Installed version: {pyinstaller_version}")
+    from cache import validate_patch_runtime
+    validate_patch_runtime()
 
 def remove_release_temp() -> None:
     for attempt in range(20):
@@ -711,6 +723,8 @@ def normalized_distribution_name(name: str) -> str:
     return name.casefold().replace("_", "-").replace(".", "-")
 
 def dependency_closure(root_name: str, *, extras: frozenset[str] = frozenset()) -> list[importlib.metadata.Distribution]:
+    from packaging.requirements import Requirement
+
     pending: list[tuple[str, frozenset[str]]] = [(root_name, extras)]
     processed_extras: dict[str, set[str]] = {}
     result: dict[str, importlib.metadata.Distribution] = {}
@@ -849,6 +863,8 @@ def release_managed_file_hashes(stage: Path) -> dict[str, str]:
         if not path.is_file():
             continue
         relative = path.relative_to(stage).as_posix()
+        if path.name.casefold() in {"install_requirements.bat", "requirements-build.txt"}:
+            raise RuntimeError(f"Source-only build file found in release staging: {relative}")
         if relative == RELEASE_MANIFEST_FILE or relative in PRESERVED_RELEASE_FILES:
             continue
         with path.open("rb") as file:
@@ -1078,9 +1094,6 @@ def validate_release_archive(archive: Path, stage: Path) -> None:
         if path.is_file()
     }
     with zipfile.ZipFile(archive, "r") as zip_file:
-        bad_member = zip_file.testzip()
-        if bad_member is not None:
-            raise RuntimeError(f"Release archive CRC validation failed: {bad_member}")
         names = zip_file.namelist()
         if len(names) != len(set(names)):
             raise RuntimeError("Release archive contains duplicate members.")
@@ -1099,19 +1112,27 @@ def validate_release_archive(archive: Path, stage: Path) -> None:
         try:
             archived_manifest = parse_json(zip_file.read(manifest_name).decode("utf-8"))
             staged_manifest = parse_json((stage / RELEASE_MANIFEST_FILE).read_text(encoding="utf-8"))
-        except (KeyError, UnicodeDecodeError, OSError, ValueError) as exc:
+        except (KeyError, UnicodeDecodeError, OSError, ValueError, zipfile.BadZipFile) as exc:
             raise RuntimeError(f"Release archive manifest is invalid: {exc}") from exc
         if archived_manifest != staged_manifest:
             raise RuntimeError("Release archive manifest does not match the staged release manifest.")
         files = archived_manifest.get("files") if isinstance(archived_manifest, dict) else None
         if not isinstance(files, dict):
             raise RuntimeError("Release archive manifest contains invalid file metadata.")
-        for relative, expected_digest in files.items():
+        expected_files = {name[len(prefix):] for name in expected_names if name != manifest_name}
+        if set(files) != expected_files - PRESERVED_RELEASE_FILES:
+            raise RuntimeError("Release archive manifest does not describe the staged managed files.")
+        for relative in sorted(expected_files):
+            expected_digest = files.get(relative)
+            if relative in PRESERVED_RELEASE_FILES:
+                with (stage / relative).open("rb") as file:
+                    expected_digest = hashlib.file_digest(file, "sha256").hexdigest()
             try:
+                # Reading through EOF verifies the ZIP CRC and SHA-256 in one pass.
                 with zip_file.open(prefix + relative, "r") as member:
                     actual_digest = hashlib.file_digest(member, "sha256").hexdigest()
-            except KeyError as exc:
-                raise RuntimeError(f"Release archive is missing managed file: {relative}") from exc
+            except zipfile.BadZipFile as exc:
+                raise RuntimeError(f"Release archive CRC validation failed: {relative}") from exc
             if actual_digest != expected_digest:
                 raise RuntimeError(f"Release archive hash mismatch: {relative}")
 
@@ -1242,19 +1263,26 @@ def main(argv: list[str] | None = None) -> int:
 def run_main_with_console_title(argv: list[str]) -> int:
     if sys.platform != "win32":
         return main(argv)
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel32.GetConsoleTitleW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint]
-    kernel32.GetConsoleTitleW.restype = ctypes.c_uint
-    kernel32.SetConsoleTitleW.argtypes = [ctypes.c_wchar_p]
-    kernel32.SetConsoleTitleW.restype = ctypes.c_bool
-    previous_title = ctypes.create_unicode_buffer(32768)
-    kernel32.GetConsoleTitleW(previous_title, len(previous_title))
-    changed = kernel32.SetConsoleTitleW(f"Building latest release... - Ninja Capture Tool (v{DISPLAY_VERSION})")
+    from runtime import ConsoleQuickEditError, suspend_console_quick_edit
+
     try:
-        return main(argv)
-    finally:
-        if changed:
-            kernel32.SetConsoleTitleW(previous_title.value)
+        with suspend_console_quick_edit():
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.GetConsoleTitleW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint]
+            kernel32.GetConsoleTitleW.restype = ctypes.c_uint
+            kernel32.SetConsoleTitleW.argtypes = [ctypes.c_wchar_p]
+            kernel32.SetConsoleTitleW.restype = ctypes.c_bool
+            previous_title = ctypes.create_unicode_buffer(32768)
+            kernel32.GetConsoleTitleW(previous_title, len(previous_title))
+            changed = kernel32.SetConsoleTitleW(f"Building latest release... - Ninja Capture Tool (v{DISPLAY_VERSION})")
+            try:
+                return main(argv)
+            finally:
+                if changed:
+                    kernel32.SetConsoleTitleW(previous_title.value)
+    except ConsoleQuickEditError as exc:
+        print_error(exc)
+        return 1
 
 if __name__ == "__main__":
     raise SystemExit(run_main_with_console_title(sys.argv[1:]))
