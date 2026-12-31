@@ -135,6 +135,29 @@ class PatchWorkflowTests(unittest.TestCase):
             self.assertFalse((content / name).exists())
             self.assertEqual(old.read_bytes(), b"corrupt")
 
+    def test_capture_protects_resolved_cache_and_reused_content_before_fingerprinting(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            base = root / "base"
+            base.mkdir()
+            cache = root / "install" / "Cache.Windows"
+            cache.mkdir(parents=True)
+            reuse = root / "reuse"
+            reuse.mkdir()
+            content = root / "content"
+            (content / "0").mkdir(parents=True)
+            try:
+                (base / "Cache.Windows").symlink_to(cache, target_is_directory=True)
+                (reuse / "Content").symlink_to(content, target_is_directory=True)
+            except OSError:
+                self.skipTest("directory symlinks unavailable")
+            parsed = args("--steam-base", str(base), "--reuse-patch", str(reuse))
+            with patch.object(engine, "base_toc_fingerprint") as fingerprint:
+                for output in (cache.parent / "output", content / "output"):
+                    with self.assertRaisesRegex(engine.RepairError, "read-only input"):
+                        workflow.validate_capture_completion(parsed, output)
+                fingerprint.assert_not_called()
+
     def test_capture_can_complete_after_launcher_exit(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

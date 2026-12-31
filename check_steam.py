@@ -30,7 +30,7 @@ STEAM_MANIFEST_MIN_VALID_SIZE = 10 * 1024**3
 # Accept 2-4 numeric components, e.g. 43.5, 43.5.4, or 43.5.4.1.
 _WARFRAME_VERSION_RE = re.compile(r"^\d+(?:\.\d+){1,3}$")
 _STEAM_APPINFO_CACHE_LOCK = threading.Lock()
-_STEAM_APPINFO_CACHE: dict[str, tuple[tuple[int, int], dict[str, object]]] = {}
+_STEAM_APPINFO_CACHE: dict[str, tuple[tuple[int, int, int], dict[str, object]]] = {}
 STEAM_QUERY_WORKER_ARGUMENT = "--internal-steam-query-worker"
 STEAM_QUERY_WORKER_SMOKE_ARGUMENT = "--internal-steam-query-worker-smoke"
 STEAM_QUERY_RESULT_PREFIX = "__NINJA_STEAM_RESULT__:"
@@ -48,11 +48,11 @@ def _read_steam_cstring(data: bytes, offset: int) -> tuple[str, int]:
         raise ValueError("Steam app-info contains an invalid UTF-8 string.") from exc
     return value, end + 1
 
-def _parse_steam_string_table(data: bytes, offset: int) -> list[str]:
-    if offset < 0 or offset + 4 > len(data):
-        raise ValueError("Steam app-info string table offset is invalid.")
-    count = int.from_bytes(data[offset:offset + 4], "little")
-    offset += 4
+def _parse_steam_string_table(data: bytes) -> list[str]:
+    if len(data) < 4:
+        raise ValueError("Steam app-info string table is truncated.")
+    count = int.from_bytes(data[:4], "little")
+    offset = 4
     if count > 1_000_000:
         raise ValueError("Steam app-info string table is implausibly large.")
     result: list[str] = []
@@ -261,14 +261,58 @@ def _steam_manifest_from_app_data(
         "source_kind": source_kind,
     }
 
+def _read_steam_app_entry(file, size: int) -> dict[str, object]:
+    header = file.read(8)
+    if len(header) != 8:
+        raise ValueError("Steam app-info header is truncated.")
+    magic, _ = struct.unpack("<II", header)
+    table_offset = None
+    if magic == 0x07564429:
+        offset_bytes = file.read(8)
+        if len(offset_bytes) != 8:
+            raise ValueError("Steam app-info v41 header is truncated.")
+        table_offset = int.from_bytes(offset_bytes, "little")
+        if not 16 <= table_offset <= size - 4:
+            raise ValueError("Steam app-info string table offset is invalid.")
+    elif magic != 0x07564428:
+        raise ValueError(f"Unsupported Steam app-info format 0x{magic:08X}.")
+
+    end = table_offset if table_offset is not None else size
+    offset = file.tell()
+    while offset + 4 <= end:
+        entry = file.read(8)
+        offset += 8
+        if len(entry) >= 4 and entry[:4] == b"\0" * 4:
+            break
+        if len(entry) != 8 or offset > end:
+            raise ValueError("Steam app-info entry header is truncated.")
+        app_id, length = struct.unpack("<II", entry)
+        if length < 60 or length > end - offset:
+            raise ValueError("Steam app-info entry size is invalid.")
+        if app_id != WARFRAME_STEAM_APP_ID:
+            offset += length
+            file.seek(offset)
+            continue
+
+        file.seek(offset + 60)
+        payload = file.read(length - 60)
+        if len(payload) != length - 60:
+            raise ValueError("Steam app-info entry is truncated.")
+        table = None
+        if table_offset is not None:
+            file.seek(table_offset)
+            table = _parse_steam_string_table(file.read(size - table_offset))
+        return _parse_steam_binary_vdf(payload, string_table=table)
+    raise RuntimeError(f"Warframe app {WARFRAME_STEAM_APP_ID} was not found in Steam app info.")
+
 def read_steam_cached_public_manifest(appinfo_path: Path | None = None) -> dict[str, object]:
     """Read Warframe's public depot manifest from Steam's local app-info cache."""
-    path = _find_steam_appinfo_path() if appinfo_path is None else appinfo_path
+    path = common.io_path(_find_steam_appinfo_path() if appinfo_path is None else appinfo_path)
     try:
         stat_before = path.stat()
     except OSError as exc:
-        raise RuntimeError(f"Could not stat Steam app-info cache {path}: {exc}") from exc
-    signature = (stat_before.st_size, stat_before.st_mtime_ns)
+        raise RuntimeError(f"Could not stat Steam app-info cache {common.display_path_text(path)}: {exc}") from exc
+    signature = (stat_before.st_ino, stat_before.st_size, stat_before.st_mtime_ns)
     cache_key = str(path.resolve(strict=False))
     with _STEAM_APPINFO_CACHE_LOCK:
         cached = _STEAM_APPINFO_CACHE.get(cache_key)
@@ -276,61 +320,19 @@ def read_steam_cached_public_manifest(appinfo_path: Path | None = None) -> dict[
             return dict(cached[1])
 
     try:
-        data = path.read_bytes()
+        with path.open("rb") as file:
+            app_data = _read_steam_app_entry(file, stat_before.st_size)
+        stat_after = path.stat()
     except OSError as exc:
-        raise RuntimeError(f"Could not read Steam app-info cache {path}: {exc}") from exc
-    if len(data) < 8:
-        raise RuntimeError("Steam app-info cache is truncated.")
-
-    magic = int.from_bytes(data[0:4], "little")
-    if magic == 0x07564429:
-        if len(data) < 16:
-            raise RuntimeError("Steam app-info v41 header is truncated.")
-        string_table_offset = int.from_bytes(data[8:16], "little")
-        string_table = _parse_steam_string_table(data, string_table_offset)
-        offset = 16
-        entries_end = string_table_offset
-    elif magic == 0x07564428:
-        string_table = None
-        offset = 8
-        entries_end = len(data)
-    else:
-        raise RuntimeError(f"Unsupported Steam app-info format 0x{magic:08X}.")
-
-    while offset + 4 <= entries_end:
-        entry_start = offset
-        app_id = int.from_bytes(data[offset:offset + 4], "little")
-        offset += 4
-        if app_id == 0:
-            break
-        if offset + 4 > entries_end:
-            raise RuntimeError("Steam app-info entry header is truncated.")
-        entry_size = int.from_bytes(data[offset:offset + 4], "little")
-        entry_end = entry_start + 8 + entry_size
-        if entry_size < 60 or entry_end > entries_end:
-            raise RuntimeError("Steam app-info entry size is invalid.")
-        if app_id != WARFRAME_STEAM_APP_ID:
-            offset = entry_end
-            continue
-
-        payload = data[entry_start + 68:entry_end]
-        try:
-            app_data = _parse_steam_binary_vdf(payload, string_table=string_table)
-        except ValueError as exc:
-            raise RuntimeError(f"Could not parse Warframe Steam app info: {exc}") from exc
-        result = _steam_manifest_from_app_data(app_data, source_kind="cache")
-        # Cache only a stable snapshot. If Steam rewrote appinfo.vdf while it was
-        # being read, return what we parsed but force a fresh read next time.
-        try:
-            stat_after = path.stat()
-        except OSError:
-            stat_after = None
-        if stat_after is not None and (stat_after.st_size, stat_after.st_mtime_ns) == signature:
-            with _STEAM_APPINFO_CACHE_LOCK:
-                _STEAM_APPINFO_CACHE[cache_key] = (signature, dict(result))
-        return result
-
-    raise RuntimeError(f"Warframe app {WARFRAME_STEAM_APP_ID} was not found in Steam app info.")
+        raise RuntimeError(f"Could not read Steam app-info cache {common.display_path_text(path)}: {exc}") from exc
+    except ValueError as exc:
+        raise RuntimeError(f"Could not parse Warframe Steam app info: {exc}") from exc
+    if (stat_after.st_ino, stat_after.st_size, stat_after.st_mtime_ns) != signature:
+        raise RuntimeError("Steam app-info cache changed while reading it.")
+    result = _steam_manifest_from_app_data(app_data, source_kind="cache")
+    with _STEAM_APPINFO_CACHE_LOCK:
+        _STEAM_APPINFO_CACHE[cache_key] = (signature, dict(result))
+    return result
 
 def _discover_steam_websocket_servers(timeout: float) -> list[tuple[str, int]]:
     url = "https://api.steampowered.com/ISteamDirectory/GetCMListForConnect/v1/?cmtype=websockets&maxcount=20&format=json"
@@ -346,7 +348,7 @@ def _discover_steam_websocket_servers(timeout: float) -> list[tuple[str, int]]:
         host, separator, port = endpoint.rpartition(":")
         if not separator:
             host, port = endpoint, "443"
-        if not host.casefold().endswith(".steamserver.net") or not port.isdecimal():
+        if not re.fullmatch(r"[a-z0-9.-]+\.steamserver\.net", host, re.I | re.ASCII) or not port.isdecimal():
             continue
         address = (host, int(port))
         if 1 <= address[1] <= 65535 and address not in servers:

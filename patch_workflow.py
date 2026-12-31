@@ -47,14 +47,28 @@ def _new_output_path() -> Path:
         suffix += 1
     return candidate
 
-def validate_capture_completion(args, metadata_root: Path) -> None:
+def _patch_inputs(args):
     base = Path(display_path_text(resolve_io_path(args.steam_base.expanduser())))
+    if not io_path(base).is_dir():
+        raise engine.RepairError(f"Steam base is not a directory: {base}")
     cache = engine.find_cache_windows_dir(io_path(base))
     if cache is None:
         raise engine.RepairError("Select the original unupdated Steam base or its Cache.Windows directory.")
-    protected = [base, cache.parent]
-    if args.reuse_patch is not None:
-        protected.append(Path(display_path_text(resolve_io_path(args.reuse_patch.expanduser()))))
+
+    reuse = Path(display_path_text(resolve_io_path(args.reuse_patch.expanduser()))) if args.reuse_patch else None
+    read_only = {base, resolve_io_path(cache).parent}
+    reuse_content = None
+    if reuse is not None:
+        candidates = (reuse / "OpenWF" / "Content", reuse / "Content", reuse)
+        reuse_content = next((candidate for candidate in candidates if io_path(candidate).is_dir() and
+                              any(io_path(candidate / namespace).is_dir() for namespace in ("0", "9", "A"))), None)
+        if reuse_content is None:
+            raise engine.RepairError(f"Previous patch has no OpenWF Content directory: {reuse}")
+        read_only.update((reuse, resolve_io_path(reuse_content)))
+    return base, cache, reuse, reuse_content, read_only
+
+def validate_capture_completion(args, metadata_root: Path) -> None:
+    _, cache, _, _, protected = _patch_inputs(args)
     for directory in protected:
         _require_disjoint(metadata_root, directory, "Capture output")
     actual = engine.base_toc_fingerprint(cache)
@@ -75,26 +89,7 @@ def complete_capture(args, session_root: Path) -> int:
     return run_patch_command(completion)
 
 def run_patch_command(args) -> int:
-    base = Path(display_path_text(resolve_io_path(args.steam_base.expanduser())))
-    if not io_path(base).is_dir():
-        raise engine.RepairError(f"Steam base is not a directory: {base}")
-    cache = engine.find_cache_windows_dir(io_path(base))
-    if cache is None:
-        raise engine.RepairError("Select the original unupdated Steam base or its Cache.Windows directory.")
-    # Protect the installation root even if the user selected Cache.Windows.
-    base_install = resolve_io_path(cache).parent
-
-    reuse = Path(display_path_text(resolve_io_path(args.reuse_patch.expanduser()))) if args.reuse_patch else None
-    reuse_content = None
-    if reuse is not None:
-        candidates = (reuse / "OpenWF" / "Content", reuse / "Content", reuse)
-        reuse_content = next((candidate for candidate in candidates if io_path(candidate).is_dir() and
-                              any(io_path(candidate / namespace).is_dir() for namespace in ("0", "9", "A"))), None)
-        if reuse_content is None:
-            raise engine.RepairError(f"Previous patch has no OpenWF Content directory: {reuse}")
-    read_only = [base, base_install]
-    if reuse is not None:
-        read_only += [reuse, resolve_io_path(reuse_content)]
+    base, cache, reuse, reuse_content, read_only = _patch_inputs(args)
     mode = args.section_mode
     source = Path(display_path_text(resolve_io_path(args.repair.expanduser()))) if args.repair else None
     output = Path(display_path_text(resolve_io_path(args.output.expanduser()))) if args.output else (

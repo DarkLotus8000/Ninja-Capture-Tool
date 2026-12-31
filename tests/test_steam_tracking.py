@@ -32,6 +32,35 @@ class SteamTrackingTests(NctTestBase):
             self.assertEqual(empty["manifest_id"], 5112463999164762556)
             self.assertEqual(empty["status"], "invalid")
 
+    def test_steam_appinfo_skips_unrelated_payloads(self) -> None:
+        data = make_steam_appinfo_v41(123, 52 * 1024**3)
+        padding = struct.pack("<II", 999, 1024**2) + bytes(1024**2)
+        table_offset = struct.unpack_from("<Q", data, 8)[0] + len(padding)
+        data = data[:8] + struct.pack("<Q", table_offset) + padding + data[16:]
+        stream = mock.Mock(wraps=io.BytesIO(data))
+        app = steam_tracking._read_steam_app_entry(stream, len(data))
+        self.assertIn("depots", app["appinfo"])
+        self.assertLess(sum(call.args[0] for call in stream.read.call_args_list), 1024)
+
+    def test_steam_appinfo_v40_inline_keys_and_truncated_entries(self) -> None:
+        payload = b"\x01name\0Warframe\0\x08"
+        data = struct.pack("<IIII", 0x07564428, 1, 230410, 60 + len(payload)) + bytes(60) + payload
+        self.assertEqual(steam_tracking._read_steam_app_entry(io.BytesIO(data), len(data)), {"name": "Warframe"})
+        with self.assertRaisesRegex(ValueError, "entry size"):
+            steam_tracking._read_steam_app_entry(io.BytesIO(data[:-1]), len(data) - 1)
+
+    def test_steam_appinfo_rejects_replaced_cache_with_same_size_and_time(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "appinfo.vdf"
+            replacement = path.with_suffix(".new")
+            path.write_bytes(make_steam_appinfo_v41(111, 1024))
+            replacement.write_bytes(make_steam_appinfo_v41(222, 1024))
+            stamp = path.stat().st_mtime_ns
+            os.utime(replacement, ns=(stamp, stamp))
+            self.assertEqual(steam_tracking.read_steam_cached_public_manifest(path)["manifest_id"], 111)
+            replacement.replace(path)
+            self.assertEqual(steam_tracking.read_steam_cached_public_manifest(path)["manifest_id"], 222)
+
     def test_steam_manifest_zero_download_is_invalid_even_with_nonzero_size(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "appinfo.vdf"
@@ -176,6 +205,7 @@ class SteamTrackingTests(NctTestBase):
             {"type": "netfilter", "endpoint": "cmp1.steamserver.net:27017"},
             {"type": "websockets", "realm": "steamchina", "endpoint": "china.steamserver.net:443"},
             {"type": "websockets", "endpoint": "external.invalid:443"},
+            {"type": "websockets", "endpoint": "external.invalid/path.steamserver.net:443"},
             {"type": "websockets", "realm": "steamglobal", "endpoint": "cmp2.steamserver.net:443"},
             {"type": "websockets", "endpoint": "cmp2.steamserver.net:443"},
             {"type": "websockets", "endpoint": "cmp3.steamserver.net"},
@@ -826,9 +856,9 @@ class SteamTrackingTests(NctTestBase):
             path = Path(tmp) / "appinfo.vdf"
             path.write_bytes(make_steam_appinfo_v41(111, 1024, 512))
             first = steam_tracking.read_steam_cached_public_manifest(path)
-            with mock.patch.object(Path, "read_bytes", wraps=Path.read_bytes) as read_bytes:
+            with mock.patch.object(Path, "open") as open_file:
                 second = steam_tracking.read_steam_cached_public_manifest(path)
-                self.assertEqual(read_bytes.call_count, 0)
+                open_file.assert_not_called()
             self.assertEqual(first["manifest_id"], second["manifest_id"])
 
             time.sleep(0.002)

@@ -289,21 +289,23 @@ def validate_ico(path: Path) -> None:
             f"ICO must contain exactly these resolutions: {', '.join(f'{size}x{size}' for size in ICO_SIZES)}: {path}"
         )
 
-def validate_requirements(root: Path = ROOT) -> None:
+def _requirements(path: Path):
     try:
         from packaging.requirements import Requirement
     except ImportError as exc:
         raise RuntimeError("The packaging dependency is missing or unusable. Run install_requirements.bat.") from exc
 
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if line and not line.startswith("#"):
+            requirement = Requirement(line)
+            if requirement.marker is None or requirement.marker.evaluate():
+                yield requirement
+
+def validate_requirements(root: Path = ROOT) -> None:
     problems = []
     for filename in ("requirements.txt", "requirements-build.txt"):
-        for line in (root / filename).read_text(encoding="utf-8").splitlines():
-            line = line.strip()
-            if not line or line.startswith("#"):
-                continue
-            requirement = Requirement(line)
-            if requirement.marker is not None and not requirement.marker.evaluate():
-                continue
+        for requirement in _requirements(root / filename):
             try:
                 installed = importlib.metadata.version(requirement.name)
             except importlib.metadata.PackageNotFoundError:
@@ -810,8 +812,8 @@ def collect_third_party_licenses(stage: Path) -> None:
 
     missing: list[str] = []
     distributions: dict[str, importlib.metadata.Distribution] = {}
-    for root_name in ("mitmproxy", "pysteam-client", "pefile", "capstone", "google-crc32c", "pycurl", "protobuf", "websockets", "vdf"):
-        for distribution in dependency_closure(root_name):
+    for requirement in _requirements(ROOT / "requirements.txt"):
+        for distribution in dependency_closure(requirement.name, extras=frozenset(requirement.extras)):
             key = normalized_distribution_name(distribution.metadata["Name"] or "")
             distributions.setdefault(key, distribution)
     for distribution in sorted(distributions.values(), key=lambda item: normalized_distribution_name(item.metadata["Name"] or "")):

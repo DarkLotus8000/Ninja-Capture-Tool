@@ -857,6 +857,16 @@ class BuildReleaseTests(NctTestBase):
             distribution.locate_file.side_effect = lambda item: root / Path(str(item))
             self.assertEqual(build_release.distribution_license_files(distribution), [license_file])
 
+    def test_license_collection_follows_runtime_requirements_and_extras(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "requirements.txt").write_text("# runtime\nexample[client]==1\nignored; python_version < '2'\n")
+            with mock.patch.object(build_release, "ROOT", root), mock.patch.object(
+                build_release, "dependency_closure", return_value=[]
+            ) as closure:
+                build_release.collect_third_party_licenses(root / "stage")
+            closure.assert_called_once_with("example", extras=frozenset({"client"}))
+
     def test_license_collection_uses_fallback_and_includes_python_license(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
