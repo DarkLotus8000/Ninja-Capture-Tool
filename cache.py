@@ -63,7 +63,7 @@ SUPPORTED_MANIFEST_VERSION = 14
 MANIFEST_INFO_SIZE_MASK = 0x1FFFFFFF
 DOWNLOAD_SPEED_WINDOW_SECONDS = 8.0
 DOWNLOAD_ETA_MIN_SAMPLE_SECONDS = 1.0
-from common import TOOL_DIR, display_path_text
+from common import TOOL_DIR, display_path_text, is_windows_reserved_device_name, validate_windows_path_component
 
 DEFAULT_TYPE_CACHE = TOOL_DIR / "TypeCache"
 MAX_DOWNLOAD_WORKERS = 1024
@@ -821,8 +821,6 @@ class OverallDownloadProgress:
     def finish(self) -> None:
         with self._lock:
             self.line.finish()
-
-
 
 MANIFEST_RE = re.compile(
     r"^B\.Cache\.(?P<kind>Windows|Dx11(?!_)|Dx12(?!_))"
@@ -2076,17 +2074,62 @@ def cdn_url(name: str) -> str:
     # base64 hash must be percent-encoded so it is not treated as a space.
     return CDN_BASE + urllib.parse.quote(name, safe="/!_-.,~")
 
-def local_path(root: Path, name: str) -> Path:
-    # Validate the raw slash-separated form before pathlib can normalize away
-    # empty or "." segments. Backslashes and colons have Windows drive/root or
-    # alternate-data-stream semantics and are never valid CDN path separators.
+def _cdn_path_parts(name: str) -> list[str]:
     parts = name.split("/")
-    if (
-        "\\" in name
-        or any(part in {"", ".", ".."} or ":" in part for part in parts)
-    ):
-        raise RepairError(f"Unsafe CDN path generated: {name}")
-    path = root.joinpath(*parts)
+    for part in parts:
+        if (part in {"", ".", ".."} or part.endswith((" ", "."))
+                or any(c in part for c in '<>:"\\|?*')
+                or any(ord(c) < 32 or ord(c) == 127 for c in part)
+                or is_windows_reserved_device_name(part)):
+            raise RepairError(f"Unsafe CDN path generated: {name}")
+        try:
+            validate_windows_path_component(part)
+        except ValueError as exc:
+            raise RepairError(str(exc)) from exc
+    return parts
+
+def canonical_cdn_object_path(path: str) -> str | None:
+    """Map URL-encoded CDN objects to their actual on-disk names."""
+    if not path.startswith("/") or ("!" not in path and "%21" not in path):
+        return None
+    if "%" in path and re.search(r"%(?![0-9A-Fa-f]{2})", path):
+        return None
+    try:
+        decoded = urllib.parse.unquote(path, errors="strict")
+        if decoded.count("/") != path.count("/") or CDN_OBJECT_RE.fullmatch(decoded) is None:
+            return None
+        _cdn_path_parts(decoded[1:])
+    except (UnicodeDecodeError, RepairError):
+        return None
+    return decoded
+
+def b_cache_manifest_identity(path: str) -> tuple[str, str, str] | None:
+    # Most requests are not manifests. Avoid revalidating their entire paths.
+    if not path.startswith("/0/"):
+        return None
+    if "%" in path:
+        path = canonical_cdn_object_path(path)
+        if path is None:
+            return None
+    # Capture must detect transitions for manifest families the parser does
+    # not yet understand, too (e.g. a future DirectX cache).
+    match = re.fullmatch(r"/0/(B\.Cache\.[^/]+\.bin)!([0-9A-Fa-f]+)_([A-Za-z0-9+\-]+)", path)
+    if match is None:
+        return None
+    return match.group(1), match.group(2).upper(), match.group(3)
+
+def h_cache_manifest_type(path: str) -> str | None:
+    if not path.startswith("/0/"):
+        return None
+    if "%" in path:
+        path = canonical_cdn_object_path(path)
+        if path is None:
+            return None
+    match = re.fullmatch(r"/0/H\.Cache\.bin!([0-9A-Fa-f]+)_[A-Za-z0-9+\-]+", path)
+    return match.group(1).upper() if match is not None else None
+
+def local_path(root: Path, name: str) -> Path:
+    path = root.joinpath(*_cdn_path_parts(name))
     if not _io_path(path).resolve().is_relative_to(_io_path(root).resolve()):
         raise RepairError(f"CDN path escapes the content root: {name}")
     return _validate_windows_output_path(path, label="Output asset path")
@@ -2333,6 +2376,34 @@ SHCC_PREAMBLE = b"SHCC\x1F\x00\x00\x00"
 # validated by Ninja Capture Tool. Reframed research manifests may omit them.
 SHCC_EMPTY_CHUNKS = bytes.fromhex("00 FF FF FF FF 00 00 00 00 00 FF FF FF FF 00 00 00 00")
 
+def _validate_container_crc(
+    data: bytes | bytearray | mmap.mmap,
+    *, progress_name: str | None = None, label: str = "SHCC",
+) -> None:
+    expected_crc = struct.unpack_from("<I", data, len(data) - 4)[0]
+    actual_crc = crc32c(data, end=len(data) - 4, progress_name=progress_name)
+    if actual_crc != expected_crc:
+        raise RepairError(
+            f"{label} CRC32C mismatch: expected 0x{expected_crc:08X}, got 0x{actual_crc:08X}."
+        )
+
+def h_cache_file_has_sane_structure(path: Path) -> bool:
+    """Validate the bounded H.Cache container without decoding its payload."""
+    try:
+        with _io_path(path).open("rb") as stream:
+            raw = stream.read(H_CACHE_MAX_RESPONSE_BYTES + 1)
+        if len(raw) < 40 or len(raw) > H_CACHE_MAX_RESPONSE_BYTES or raw[:8] != SHCC_PREAMBLE:
+            return False
+        _, unpacked_size, packed_size, _, payload_end = _chunk_header(raw, 8)
+        if not (unpacked_size and packed_size) or unpacked_size > H_CACHE_MAX_RESPONSE_BYTES:
+            return False
+        if raw[payload_end:-4] != SHCC_EMPTY_CHUNKS + b"\x52":
+            return False
+        _validate_container_crc(raw)
+        return True
+    except (OSError, RepairError):
+        return False
+
 def _unwrap_outer_compressed_shcc(
     data: bytes | bytearray | mmap.mmap,
     oodle: Oodle,
@@ -2348,12 +2419,7 @@ def _unwrap_outer_compressed_shcc(
     """
     if len(data) < 13 or data[-5] != 0x43:
         raise RepairError("Invalid outer-compressed SHCC footer.")
-    expected_crc = struct.unpack_from("<I", data, len(data) - 4)[0]
-    actual_crc = crc32c(data, end=len(data) - 4, progress_name=progress_name)
-    if actual_crc != expected_crc:
-        raise RepairError(
-            f"Outer SHCC CRC32C mismatch: expected 0x{expected_crc:08X}, got 0x{actual_crc:08X}."
-        )
+    _validate_container_crc(data, progress_name=progress_name, label="Outer SHCC")
     raw_size = struct.unpack_from("<I", data, len(data) - 9)[0]
     if raw_size < len(SHCC_PREAMBLE):
         raise RepairError(f"Invalid outer-compressed SHCC raw size: {raw_size}.")
@@ -2381,12 +2447,7 @@ def shcc_header_and_hash(
             raise RepairError(
                 f"Invalid SHCC footer marker: expected 0x52, got 0x{data[-5]:02X}."
             )
-        expected_crc = struct.unpack_from("<I", data, len(data) - 4)[0]
-        actual_crc = crc32c(data, end=len(data) - 4, progress_name=progress_name)
-        if actual_crc != expected_crc:
-            raise RepairError(
-                f"SHCC CRC32C mismatch: expected 0x{expected_crc:08X}, got 0x{actual_crc:08X}."
-            )
+        _validate_container_crc(data, progress_name=progress_name)
 
     header, _next_offset = _decode_chunk(
         data, 8, oodle,
@@ -4304,13 +4365,8 @@ def extract_openwf_missing_objects(log_path: Path) -> tuple[list[str], int, bool
                     session_found = True
                 match = OPENWF_404_RE.search(line)
                 if match is not None:
-                    # The trace can contain URL-encoded CDN names. Decode once,
-                    # without treating a literal base64 '+' as a space.
-                    try:
-                        path = urllib.parse.unquote(match.group("path").partition("?")[0], errors="strict")
-                    except UnicodeDecodeError:
-                        path = ""
-                    if CDN_OBJECT_RE.fullmatch(path) and not any(ord(c) < 32 or ord(c) == 127 for c in path):
+                    path = canonical_cdn_object_path(match.group("path").partition("?")[0])
+                    if path is not None:
                         all_objects.add(path)
                         if session_found:
                             current_objects[path] = None
@@ -4365,28 +4421,12 @@ def extract_packages_from_cache(root: Path, oodle: Oodle) -> tuple[CacheEntry, b
     return entry, _decode_cache_entry(entry, read_cache_entry_raw(entry), oodle,
                                      progress_name="Packages.bin")
 
-
-
-
-
-
-
-_CACHE_METADATA_NAMES = {"packages.bin", "dependancies.bin", "dependencies.bin", "languages.bin"}
-_LOOSE_METADATA_NAMES = _CACHE_METADATA_NAMES | {"warframe.x64.exe", "buildlabel.txt"}
-_METADATA_TOC_RE = re.compile(r"[HBF]\..+\.toc", re.IGNORECASE)
-_METADATA_SAMPLE_LIMIT = 64 * 1024
-_RESEARCH_B_CACHE_RE = re.compile(r"B\.Cache\.[A-Za-z0-9_]+\.bin", re.IGNORECASE)
-
-
-
 def _manifest_header_self_hash(header: bytes) -> bool:
     if len(header) < 20:
         return False
     digest = hashlib.md5(SHCC_PREAMBLE)
     digest.update(memoryview(header)[16:])
     return header[:16] == digest.digest()
-
-
 
 def _packages_u32(data: bytes, offset: int, what: str) -> int:
     if offset < 0 or offset + 4 > len(data):
@@ -4908,6 +4948,25 @@ def _load_packages_parent_index(
             f"the validated v46 layout: {exc}"
         ) from exc
     return path, type_id, index
+
+def _load_target_packages_parent_index(
+    content_root: Path,
+    oodle: Oodle,
+    expected_hash: str | None,
+    reuse_content_root: Path | None,
+) -> tuple[Path, int, PackagesParentIndex]:
+    try:
+        return _load_packages_parent_index(content_root, oodle, expected_hash=expected_hash)
+    except (PackagesAmbiguityError, UnsupportedPackagesVersionError, UnsupportedPackagesLayoutError):
+        raise
+    except RepairError:
+        # Without a target hash, an older patch is not evidence for this build.
+        if expected_hash is None or reuse_content_root is None:
+            raise
+
+    result = _load_packages_parent_index(reuse_content_root, oodle, expected_hash=expected_hash)
+    print("[Packages] Reusing exact target metadata from the previous patch.")
+    return result
 
 def _packages_parent_chain(
     logical_path: str,
@@ -5938,8 +5997,8 @@ def run(
         if bootstrap is not None:
             packages_path, packages_type, packages_index = bootstrap.packages
         else:
-            packages_path, packages_type, packages_index = _load_packages_parent_index(
-                content_root, oodle, expected_hash=target_packages_hash
+            packages_path, packages_type, packages_index = _load_target_packages_parent_index(
+                content_root, oodle, target_packages_hash, reuse_content_root
             )
         print(
             f"[Packages] Parent index: {packages_path.name} | "
@@ -6392,10 +6451,6 @@ def run(
     else:
         print("Repair completed successfully.")
     return 0
-
-
-
-
 
 # Launcherless bootstrap. The index establishes the loose target inventory, while
 # H.Cache identifies the target B.Cache manifests used for object-level comparison.

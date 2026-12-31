@@ -14,8 +14,6 @@ py -3.14 -m pip install -r requirements.txt
 py -3.14 ninja_capture_tool.py
 ```
 
-Building a release additionally requires PyInstaller.
-
 ## Usage
 
 ```text
@@ -28,7 +26,9 @@ Don't use Process Monitor while using Local Capture, to prevent crashing. If Loc
 
 Persistent settings are stored in `config.json`; command-line options override them for the current run.
 
-For an **Update Patch**, start from the original, unupdated Steam manifest base for that content update and make sure to download files for all languages & DirectX versions by changing the launcher settings and letting it finish downloading. Consider keeping a separate untouched copy of the Steam base so it can be reused for later Update Patches without downloading the full base again. If needed, a Steam base can be checked first with [Ninja Patch Tool's `verify_base`](https://github.com/DarkLotus8000/Ninja-Patch-Tool#verify-a-base) command. Capturing **Stripped Assets** does not require an original Steam base, but some assets such as ability videos should be captured from a fresh Warframe installation where those assets have not already been cached by the game, as viewing them again may not trigger another network request.
+For an **Update Patch**, use the original, unupdated Steam manifest base for that content update. Keep a separate untouched copy for automatic patch completion or launcherless patch creation. If capturing manually without completion, download files for all languages and DirectX versions through the launcher.
+
+For **Stripped Assets**, a Steam base is not required for normal capture. Some assets (e.g. ability videos) may need a fresh Warframe installation to trigger downloads.
 
 ## Options
 
@@ -38,7 +38,7 @@ For an **Update Patch**, start from the original, unupdated Steam manifest base 
 - `-S, --no-stop-on-exit` - Disable automatic stopping when selected processes exit
 - `-w, --stop-on-exit-delay SECONDS` - Automatic stop delay, from 1 to 3600 seconds
 - `-P, --port PORT` - Local proxy port for System Proxy mode
-- `-o, --output DIRECTORY` - Exact capture output directory for this run
+- `-o, --output DIRECTORY` - Exact output directory for this run
 - `-V, --version-session-name` - Name automatic session directories after the current Warframe version from the official PC patch notes
 - `-d, --debug [global]` - Enable debug logging; `global` logs all connections in Local Capture
 - `-D, --no-debug` - Disable debug logging
@@ -54,13 +54,13 @@ For an **Update Patch**, start from the original, unupdated Steam manifest base 
 
 ## Update patch completion
 
-Capture normally and automatically complete missing assets after the selected processes exit (automatic stopping is enabled with --steam-base in Local Capture; press Ctrl+C to finish manually):
+Automatically complete missing assets after normal capture (when the selected processes exit in Local Capture, or when pressing Ctrl+C):
 
 ```bat
-NinjaCaptureTool.exe --steam-base "D:\Warframe\Base" --process Launcher.exe --stop-on-exit
+NinjaCaptureTool.exe --steam-base "D:\Warframe\Base" --process Launcher.exe
 ```
 
-Use a separate untouched Steam base, not the installation being updated by the launcher.
+Use a separate untouched Steam base, not the installation being updated by the launcher. You can check the base with [Ninja Patch Tool's `verify_base`](https://github.com/DarkLotus8000/Ninja-Patch-Tool#verify-a-base).
 
 ## Launcherless update patches and repair
 
@@ -76,7 +76,7 @@ Complete an existing captured patch:
 NinjaCaptureTool.exe --repair "D:\Patches\Hotfix" --steam-base "D:\Warframe\Base"
 ```
 
-Launcherless is experimental. It uses the current target index, H.Cache, B.Cache and Packages.bin, compares individual cache objects against the original base, and downloads only missing/changed objects (plus required metadata and FontCache coverage). It does not run the launcher or download entire Cache.Windows archives. The Steam base and previous patches are read-only. A nonzero exit means the patch is incomplete.
+Launcherless is experimental; it downloads changed/missing CDN objects and required metadata. The Steam base and previous patches are read-only. A nonzero exit means the patch is incomplete.
 
 - `-L, --launcherless` - Create a new update patch without the launcher
 - `-R, --repair PATCH` - Complete an existing capture in place
@@ -85,7 +85,6 @@ Launcherless is experimental. It uses the current target index, H.Cache, B.Cache
 - `-j, --workers N` - Worker limit (1–1024; all logical CPU cores by default); aliases: `--download-workers`, `--download-threads`
 - `-q, --only-stripped` - Export changed/new stripped assets into a separate new output directory
 - `-Q, --no-stripped` - Exclude stripped assets from completion (does not delete already-captured files)
-- `-o, --output DIRECTORY` - New launcherless/stripped output; defaults to a timestamped directory under output/
 - `-t, --type-cache DIRECTORY` / `-T, --no-type-cache` - Override or disable the default TypeCache/ directory
 - `-I, --index FILE` - Supply the current target index.txt if automatic retrieval fails
 - `-M, --manifest-type HEX` - Specify the target H/B.Cache type if automatic detection fails
@@ -93,7 +92,7 @@ Launcherless is experimental. It uses the current target index, H.Cache, B.Cache
 - `-O, --serial-oodle` - Serialize Oodle decompression if concurrent decoding causes issues
 - `-l, --openwf-log FILE` - Use current-session OpenWF missing-object requests as fallback evidence
 
-Completion options also apply after normal capture when --steam-base is provided. --index and --manifest-type are launcherless only. The cache and download engine is based on [Warframe Patch Repair](https://github.com/DarkLotus8000/Warframe-Patch-Repair). TypeCache is enabled by default beside the tool.
+Completion options also apply after normal capture with `--steam-base`. `--index` and `--manifest-type` are launcherless only. Based on [Warframe Patch Repair](https://github.com/DarkLotus8000/Warframe-Patch-Repair).
 
 ## Build a release
 
@@ -104,11 +103,7 @@ py -3.14 -m pip install pyinstaller
 py -3.14 build_release.py
 ```
 
-Add `-e` / `--extract` to also extract the completed release ZIP beside the archive while still producing the normal ZIP and SHA-256 checksum:
-
-```bat
-py -3.14 build_release.py -e
-```
+Add `-e` / `--extract` to also extract the release ZIP.
 
 Upload both generated files to the matching GitHub Release (`vVERSION`):
 

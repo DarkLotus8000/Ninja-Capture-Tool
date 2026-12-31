@@ -2436,6 +2436,14 @@ class SessionTests(NctTestBase):
             self.assertTrue(session_root.exists())
             self.assertEqual(common.read_json_object(manifest_path)["status"], "completed_with_warnings")
 
+    def test_unreadable_session_is_not_considered_empty(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            session = Path(tmp)
+            (session / "empty").mkdir()
+            self.assertFalse(common.session_has_payload(session))
+            with mock.patch.object(common.os, "scandir", side_effect=PermissionError("fixture")):
+                self.assertTrue(common.session_has_payload(session))
+
     def test_stale_session_recovery_never_touches_unrelated_temp_directory(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

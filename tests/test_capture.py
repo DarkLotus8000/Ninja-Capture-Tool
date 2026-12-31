@@ -103,6 +103,25 @@ class CaptureTests(NctTestBase):
             Path("Cache.Windows") / "Foo.cache",
         )
 
+    def test_cdn_capture_names_match_patch_completion_names(self) -> None:
+        path = "/0/B.Cache.Windows.bin!E_a+b"
+        encoded = "/0/B.Cache.Windows.bin%21E_a%2Bb"
+        with tempfile.TemporaryDirectory() as tmp:
+            session = self.make_session(Path(tmp))
+            store = capture.CaptureStore(session, self.manifest_path_for(session))
+            store._h_cache_fetch_started = True
+            for request in (encoded, path):
+                url = "https://content.warframe.com" + request
+                with contextlib.redirect_stdout(io.StringIO()):
+                    writer = store.begin(url, 200, 3)
+                    writer.feed(b"abc")
+                    writer.feed(b"")
+                self.assertEqual(writer.url_path, path)
+                self.assertEqual(capture.capture_relative_path(url), Path(path[1:]))
+            self.assertEqual(store.manifest["duplicates"], 1)
+            self.assertFalse(store.capture_disabled)
+            self.assertEqual((session / "OpenWF" / "Content" / path[1:]).read_bytes(), b"abc")
+
     def test_capture_path_neutralizes_traversal_and_windows_reserved_names(self) -> None:
         self.assertEqual(
             capture.capture_relative_path("https://content.warframe.com/../CON/file:name"),
@@ -277,6 +296,24 @@ class CaptureTests(NctTestBase):
                 time.sleep(0.05)
                 self.assertGreaterEqual(write_json.call_count, 1)
                 store.close_metadata()
+
+    def test_large_capture_metadata_batch_does_not_force_repeated_writes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            session = self.make_session(Path(tmp))
+            store = capture.CaptureStore(session, self.manifest_path_for(session))
+            with (
+                mock.patch.object(capture, "MANIFEST_FLUSH_INTERVAL_SECONDS", 60),
+                mock.patch.object(capture, "atomic_write_json") as write_json,
+            ):
+                store.start_metadata_flusher()
+                try:
+                    for _ in range(1000):
+                        store.record_skipped_http()
+                    write_json.assert_not_called()
+                    self.assertEqual(store.manifest["skipped_http"], 1000)
+                finally:
+                    store.close_metadata()
+                write_json.assert_called_once()
 
     def test_live_reload_rejects_a_b_a_snapshot_mismatch(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -784,31 +821,31 @@ class CaptureTests(NctTestBase):
         self.assertFalse(hasattr(capture, "_OodleHCacheDecoder"))
 
     def test_crc32c_matches_standard_known_vector(self) -> None:
-        self.assertEqual(capture.crc32c(b"123456789"), 0xE3069283)
+        self.assertEqual(cache.crc32c(b"123456789"), 0xE3069283)
 
     def test_h_cache_shcc_validation_is_container_strict_but_codec_agnostic(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "H.Cache.bin!E_---------------------w"
             valid = make_shcc_container(b"opaque-compressed-payload", chunk_type=0x7F)
             path.write_bytes(valid)
-            self.assertTrue(capture.CaptureStore._h_cache_file_has_sane_structure(path))
+            self.assertTrue(cache.h_cache_file_has_sane_structure(path))
 
             cases: dict[str, bytes] = {}
 
             bad_header = bytearray(valid)
             bad_header[4] ^= 1
-            bad_header[-4:] = struct.pack("<I", capture.crc32c(bytes(bad_header[:-4])))
+            bad_header[-4:] = struct.pack("<I", cache.crc32c(bytes(bad_header[:-4])))
             cases["header"] = bytes(bad_header)
 
             bad_size = bytearray(valid)
             compressed_size = struct.unpack_from("<I", bad_size, 13)[0]
             struct.pack_into("<I", bad_size, 13, compressed_size + 1)
-            bad_size[-4:] = struct.pack("<I", capture.crc32c(bytes(bad_size[:-4])))
+            bad_size[-4:] = struct.pack("<I", cache.crc32c(bytes(bad_size[:-4])))
             cases["declared compressed size"] = bytes(bad_size)
 
             bad_trailer = bytearray(valid)
             bad_trailer[-5] ^= 1
-            bad_trailer[-4:] = struct.pack("<I", capture.crc32c(bytes(bad_trailer[:-4])))
+            bad_trailer[-4:] = struct.pack("<I", cache.crc32c(bytes(bad_trailer[:-4])))
             cases["trailer"] = bytes(bad_trailer)
 
             bad_crc = bytearray(valid)
@@ -818,7 +855,21 @@ class CaptureTests(NctTestBase):
             for label, value in cases.items():
                 with self.subTest(label=label):
                     path.write_bytes(value)
-                    self.assertFalse(capture.CaptureStore._h_cache_file_has_sane_structure(path))
+                    self.assertFalse(cache.h_cache_file_has_sane_structure(path))
+
+    def test_h_cache_validation_bounds_disk_read_before_crc(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "H.Cache.bin"
+            with path.open("wb") as stream:
+                stream.truncate(1024)
+            with mock.patch.object(cache, "H_CACHE_MAX_RESPONSE_BYTES", 128), \
+                    mock.patch.object(cache, "crc32c") as checksum:
+                self.assertFalse(cache.h_cache_file_has_sane_structure(path))
+                checksum.assert_not_called()
+            file = mock.mock_open(read_data=b"x" * 129)
+            with mock.patch.object(Path, "open", file), mock.patch.object(cache, "H_CACHE_MAX_RESPONSE_BYTES", 128):
+                self.assertFalse(cache.h_cache_file_has_sane_structure(path))
+            file().read.assert_called_once_with(129)
 
     def test_generated_unmanaged_does_not_claim_or_remove_preexisting_duplicate(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

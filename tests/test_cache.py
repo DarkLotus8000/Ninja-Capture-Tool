@@ -256,6 +256,42 @@ class PackagesSelectionTests(unittest.TestCase):
                     repair._load_packages_parent_index(root, object(), expected_hash=repair.b64m_encode(target))
                 parse.assert_not_called()
 
+    def test_previous_patch_supplies_only_verified_target_packages_metadata(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            current = root / "current"
+            previous = root / "previous"
+            target = bytes(range(16))
+            exact = self._make_object(previous, 0x11, target, b"target")
+            index = repair.PackagesParentIndex(46, 1, {"/A": "/B"}, "v46 directory-block", 1)
+            expected_hash = repair.b64m_encode(target)
+            with patch.object(repair, "shcc_header_and_hash", return_value=(packages_header(46), target)) as decode, \
+                    patch.object(repair, "_read_packages_parent_index", return_value=index), redirect_stdout(io.StringIO()):
+                result = repair._load_target_packages_parent_index(current, object(), expected_hash, previous)
+                self.assertEqual(result, (exact, 0x11, index))
+                decode.assert_called_once()
+                self.assertFalse(current.exists())
+                self.assertEqual(exact.read_bytes(), b"target")
+                with self.assertRaises(repair.RepairError):
+                    repair._load_target_packages_parent_index(current, object(), None, previous)
+                decode.assert_called_once()
+            with patch.object(repair, "shcc_header_and_hash", return_value=(packages_header(46), bytes(16))), redirect_stdout(io.StringIO()):
+                with self.assertRaisesRegex(repair.RepairError, "hash mismatch"):
+                    repair._load_target_packages_parent_index(current, object(), expected_hash, previous)
+
+    def test_previous_patch_cannot_override_unsupported_target_packages(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            current = root / "current"
+            previous = root / "previous"
+            target = bytes(range(16))
+            self._make_object(current, 0x10, target, b"current")
+            self._make_object(previous, 0x10, target, b"previous")
+            with patch.object(repair, "shcc_header_and_hash", return_value=(packages_header(47), target)) as decode, redirect_stdout(io.StringIO()):
+                with self.assertRaises(repair.UnsupportedPackagesVersionError):
+                    repair._load_target_packages_parent_index(current, object(), repair.b64m_encode(target), previous)
+                decode.assert_called_once()
+
     def test_single_unsupported_packages_version_is_fatal(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             content_root = Path(temp)
@@ -421,42 +457,6 @@ class SeededPackagesTests(unittest.TestCase):
                 )
             with self.assertRaises(repair.PackagesAmbiguityError):
                 repair.extract_packages_from_cache(cache, object())
-
-class ResearchMetadataTests(unittest.TestCase):
-    @staticmethod
-    def write_cache(cache, name, entries):
-        data = bytearray()
-        toc = bytearray(struct.pack("<II", repair.TOC_MAGIC, 20))
-        for filename, payload in entries:
-            toc += repair.TOC_ENTRY.pack(len(data), 1, len(payload), len(payload),
-                                         0, 0, filename.encode("ascii"))
-            data += payload
-        (cache / (name + ".toc")).write_bytes(toc)
-        (cache / (name + ".cache")).write_bytes(data)
-
-
-
-
-
-
-    @staticmethod
-    def self_hashed(payload):
-        return repair.hashlib.md5(repair.SHCC_PREAMBLE + payload).digest() + payload
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 class BaseComparisonTests(unittest.TestCase):
     @staticmethod
@@ -2514,11 +2514,28 @@ class FilesystemDiagnosticTests(unittest.TestCase):
                 "0/../escape!1_hash",
                 "0/./escape!1_hash",
                 "0//escape!1_hash",
+                "0/CON/escape!1_hash",
+                "0/folder./escape!1_hash",
+                "0/folder /escape!1_hash",
+                "0/Lotus/asset?name!1_hash",
             )
             for name in invalid_names:
                 with self.subTest(name=name):
                     with self.assertRaisesRegex(repair.RepairError, "Unsafe CDN path generated"):
                         repair.local_path(root, name)
+
+    def test_canonical_cdn_url_decodes_once_and_preserves_base64_plus(self):
+        for logical in ("/Lotus/My Asset.bin", "/Lotus/Percent%20.bin", "/Lotus/日本語.bin"):
+            name = repair.cache_name(logical, 0xE, "a+b-c", "0")
+            url = repair.cdn_url(name)
+            self.assertEqual(repair.canonical_cdn_object_path(repair.urllib.parse.urlsplit(url).path), "/" + name)
+
+    def test_canonical_cdn_url_rejects_nonrepresentable_paths(self):
+        for path in ("/0/%2e%2e/a!E_hash", "/0/a%2Fb!E_hash", "/0/CON/a!E_hash",
+                     "/0/a%3Ab!E_hash", "/0/a%ZZ!E_hash", "/0/dir%20/a!E_hash",
+                     "/0/" + "a" * 256 + "!E_hash"):
+            with self.subTest(path=path):
+                self.assertIsNone(repair.canonical_cdn_object_path(path))
 
     def test_iter_toc_entries_rejects_negative_live_file_fields(self) -> None:
         cases = (

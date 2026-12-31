@@ -28,6 +28,7 @@ from unittest import mock
 
 import build_release
 import capture
+import cache
 import common
 import config as nct_config
 import elevation
@@ -58,7 +59,7 @@ def make_shcc_container(payload: bytes = b"compressed-manifest", *, chunk_type: 
         b"\xff\xff\xff\xff"
         b"\x00\x00\x00\x00\x52"
     )
-    raw += struct.pack("<I", capture.crc32c(bytes(raw)))
+    raw += struct.pack("<I", cache.crc32c(bytes(raw)))
     return bytes(raw)
 
 def make_steam_appinfo_v41(manifest_id: int, size: int, download: int = 1) -> bytes:

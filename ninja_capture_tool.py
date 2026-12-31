@@ -855,11 +855,6 @@ def main(argv: list[str] | None = None) -> int:
                 except KeyboardInterrupt:
                     return 0
 
-                if args.steam_base is not None:
-                    from patch_workflow import validate_capture_completion
-                    metadata_root = options["output_path"].parent if options["output_path"] is not None else options["output_root"]
-                    validate_capture_completion(args, metadata_root)
-
                 mode = str(options["capture_mode"])
                 nct_runtime.show_console_window()
                 session = None
@@ -884,6 +879,11 @@ def main(argv: list[str] | None = None) -> int:
                         )
                         if update_result is not None:
                             return update_result
+
+                        if args.steam_base is not None:
+                            from patch_workflow import validate_capture_completion
+                            metadata_root = options["output_path"].parent if options["output_path"] is not None else options["output_root"]
+                            validate_capture_completion(args, metadata_root)
 
                         validate_mitmproxy_installation()
                         validate_windows_capture_package()
@@ -918,8 +918,11 @@ def main(argv: list[str] | None = None) -> int:
                         session.cleanup()
                 if session.failed is True:
                     return 1
-                if (args.steam_base is not None and session.cleaned_up and not session.console_closing
-                        and session.session_root is not None and session.end_reason in {"stop_on_exit", "ctrl_c"}):
+                if (args.steam_base is not None and not session.console_closing
+                        and session.end_reason in {"stop_on_exit", "ctrl_c"}):
+                    if not session.cleaned_up or session.applied_proxy is not None or session.session_root is None:
+                        print_error("Capture cleanup did not finish; automatic patch completion was not started.")
+                        return 1
                     from patch_workflow import complete_capture
                     # Capture's control handler consumes Ctrl+C. Restore normal interruption
                     # behavior for the one-shot completion after the proxy has stopped.

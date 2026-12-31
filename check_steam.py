@@ -801,7 +801,10 @@ class _PCPatchNotesParser(HTMLParser):
         href = dict(attrs).get("href")
         if not href:
             return
-        url = urlsplit(href)
+        try:
+            url = urlsplit(href)
+        except ValueError:
+            return
         if url.netloc and (url.scheme not in {"", "https"} or url.netloc.lower() != "www.warframe.com"):
             return
         if url.scheme and url.scheme != "https":

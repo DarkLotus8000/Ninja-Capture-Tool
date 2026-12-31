@@ -8,7 +8,6 @@ import lzma
 import os
 import re
 import shutil
-import struct
 import tempfile
 import threading
 import time
@@ -37,7 +36,13 @@ from common import (
     is_windows_reserved_device_name,
 )
 
-from cache import crc32c
+from cache import (
+    H_CACHE_MAX_RESPONSE_BYTES,
+    b_cache_manifest_identity,
+    canonical_cdn_object_path,
+    h_cache_file_has_sane_structure,
+    h_cache_manifest_type,
+)
 
 DNS_CACHE_MAX_IPS = 4096
 DNS_CACHE_MAX_NAMES_PER_IP = 8
@@ -47,7 +52,6 @@ MANIFEST_FLUSH_INTERVAL_SECONDS = 0.75
 SAVING_PROGRESS_REPORT_INTERVAL_SECONDS = 0.25
 SAVING_PROGRESS_DISPLAY_DELAY_SECONDS = 0.5
 SAVING_PROGRESS_SPEED_WINDOW_SECONDS = 1.5
-H_CACHE_MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 MANUAL_H_CACHE_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -169,16 +173,6 @@ def is_target_request(host: str, url: str) -> bool:
     except ValueError:
         return False
     return parsed.scheme.casefold() in {"http", "https"} and (parsed.hostname or "").casefold() == TARGET_HOST
-
-def b_cache_manifest_identity(path: str) -> tuple[str, str, str] | None:
-    match = re.fullmatch(r"/0/(B\.Cache\.[^/]+\.bin)!([A-Za-z0-9]+)_(.+)", path)
-    if match is None:
-        return None
-    return match.group(1), match.group(2), match.group(3)
-
-def h_cache_manifest_type(path: str) -> str | None:
-    match = re.fullmatch(r"/0/H\.Cache\.bin!([A-Za-z0-9]+)_.+", path)
-    return match.group(1) if match is not None else None
 
 def is_filtered_root_url(url: str) -> bool:
     try:
@@ -348,6 +342,12 @@ def capture_relative_path(url: str) -> Path:
         path = urlsplit(url).path
     except ValueError as exc:
         raise ValueError(f"Invalid request URL: {url!r}") from exc
+
+    return _capture_path_parts(path, canonical_cdn_object_path(path))
+
+def _capture_path_parts(path: str, canonical: str | None) -> Path:
+    if canonical is not None:
+        return Path(*canonical[1:].split("/"))
 
     if path in {"", "/"}:
         return Path("~root")
@@ -563,7 +563,6 @@ class CaptureStore:
         self.reserved_bytes = 0
         self._metadata_error_reported = False
         self._metadata_dirty = False
-        self._metadata_changes = 0
         self._metadata_stop = threading.Event()
         self._metadata_thread: threading.Thread | None = None
         self._last_progress_report = 0.0
@@ -875,38 +874,6 @@ class CaptureStore:
         self._remove_generated_unmanaged()
         self.log(f"WARNING: {message} UNMANAGED was not created.")
 
-    @staticmethod
-    def _h_cache_file_has_sane_structure(path: Path) -> bool:
-        try:
-            raw = path.read_bytes()
-        except OSError:
-            return False
-
-        # Validate the SHCC container without interpreting or decompressing its
-        # payload. The chunk type is intentionally not restricted so a future
-        # compression-codec change does not by itself make a valid H.Cache.bin
-        # unusable to Ninja Capture Tool.
-        if len(raw) < 40 or len(raw) > H_CACHE_MAX_RESPONSE_BYTES:
-            return False
-        if raw[:8] != b"SHCC\x1f\x00\x00\x00":
-            return False
-
-        decompressed_size, compressed_size = struct.unpack_from("<II", raw, 9)
-        if decompressed_size == 0 or compressed_size == 0:
-            return False
-        payload_end = 17 + compressed_size
-        if payload_end + 23 != len(raw):
-            return False
-        if raw[payload_end:-4] != (
-            b"\x00\xff\xff\xff\xff"
-            b"\x00\x00\x00\x00\x00"
-            b"\xff\xff\xff\xff"
-            b"\x00\x00\x00\x00\x52"
-        ):
-            return False
-        expected_crc = struct.unpack_from("<I", raw, len(raw) - 4)[0]
-        return crc32c(raw, end=len(raw) - 4) == expected_crc
-
     def _publish_validated_unmanaged(self, manifest_type: str) -> bool:
         with self.lock:
             if (
@@ -964,7 +931,7 @@ class CaptureStore:
                 f"H.Cache.bin manifest type {manifest_type} does not match the captured B.Cache manifest type {expected_type}.",
             )
             return False
-        if not self._h_cache_file_has_sane_structure(path):
+        if not h_cache_file_has_sane_structure(path):
             self._record_h_cache_validation_error(
                 relative_key,
                 "H.Cache.bin failed SHCC container validation.",
@@ -1313,7 +1280,6 @@ class CaptureStore:
                     self.log("WARNING: The output drive is full; session information will be saved when space is available.")
             return False
         self._metadata_dirty = False
-        self._metadata_changes = 0
         if self._metadata_error_reported:
             self._metadata_error_reported = False
             self.log("Session metadata writing recovered.")
@@ -1321,12 +1287,9 @@ class CaptureStore:
 
     def _persist_manifest(self, *, force: bool = False) -> bool:
         self._metadata_dirty = True
-        self._metadata_changes += 1
-        if (
-            force
-            or self._metadata_thread is None
-            or self._metadata_changes >= 32
-        ):
+        # During capture, the periodic flusher bounds how old the metadata is.
+        # Avoid serializing the entire growing inventory every few responses.
+        if force or self._metadata_thread is None:
             return self._write_manifest_locked()
         return True
 
@@ -1546,14 +1509,14 @@ class CaptureStore:
         process_name: str | None = None,
         process_pid: int | None = None,
     ) -> "CaptureWriter":
-        relative = capture_relative_path(url)
         try:
-            parsed_url = urlsplit(url)
+            path = urlsplit(url).path
         except ValueError as exc:
             raise ValueError(f"Invalid request URL: {url!r}") from exc
+        canonical = canonical_cdn_object_path(path)
         return self._begin_writer(
-            relative,
-            parsed_url.path or "/",
+            _capture_path_parts(path, canonical),
+            canonical or path or "/",
             status,
             expected_size,
             record_metadata,
@@ -1681,7 +1644,6 @@ class CaptureStore:
         with self.lock:
             self.manifest["disk_full_errors"] = int(self.manifest.get("disk_full_errors", 0)) + 1
             self._metadata_dirty = True
-            self._metadata_changes += 1
         try:
             while True:
                 with self.lock:
@@ -2161,7 +2123,7 @@ class CaptureStore:
             conflict_record["status"] = writer.status
         self.conflicts.append(conflict_record)
         self.manifest["conflict_count"] = len(self.conflicts)
-        self._persist_manifest()
+        self._persist_manifest(force=True)
         self.log(
             f"[Conflict] {self._writer_log_fields(writer)} | changed during the same capture; preserved separately",
             file_suffix=self._writer_log_provenance(writer),

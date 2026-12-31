@@ -868,7 +868,8 @@ def reconcile_interrupted_session_manifest(
 ) -> tuple[int, list[str]]:
     """Add files that reached OpenWF/Content before an interrupted metadata flush."""
     content_root = io_path(session / "OpenWF" / "Content")
-    if content_root.is_symlink() or not content_root.is_dir():
+    if (path_is_reparse_point(content_root.parent)
+            or path_is_reparse_point(content_root) or not content_root.is_dir()):
         return 0, []
     files = manifest.get("files")
     if not isinstance(files, dict):
@@ -971,10 +972,12 @@ def load_capture_session_manifest(manifest_path: Path) -> dict[str, Any] | None:
 
 def remove_empty_capture_session_directory(session: Path, *, remove_root: bool) -> None:
     session = io_path(session)
+    if path_is_reparse_point(session):
+        raise OSError(f"Refusing to remove a linked capture directory: {display_path_text(session)}")
     if remove_root:
         shutil.rmtree(session)
         return
-    if session.is_symlink() or not session.is_dir():
+    if not session.is_dir():
         return
     for directory, _, _ in os.walk(session, topdown=False):
         current = Path(directory)
@@ -986,9 +989,28 @@ def remove_empty_capture_session_directory(session: Path, *, remove_root: bool) 
             pass
 
 def session_has_payload(session: Path) -> bool:
-    session = io_path(session)
+    root = io_path(session)
+    if path_is_reparse_point(root):
+        return True
+    pending = [root]
     try:
-        return any(path.is_symlink() or path.is_file() for path in session.rglob("*"))
+        # Path.rglob can suppress permission errors; don't classify an
+        # unreadable directory as empty or descend through a junction.
+        while pending:
+            current = pending.pop()
+            try:
+                iterator = os.scandir(current)
+            except FileNotFoundError:
+                return current != root
+            with iterator as entries:
+                for entry in entries:
+                    if not entry.is_dir(follow_symlinks=False):
+                        return True
+                    if (os.name == "nt" and entry.stat(follow_symlinks=False).st_file_attributes
+                            & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                        return True
+                    pending.append(Path(entry.path))
+        return False
     except OSError:
         # Recovery must be conservative. An unreadable session is never considered
         # empty and therefore is never deleted automatically.
@@ -1012,7 +1034,8 @@ def _recover_stale_session(
     allow_empty_starting_cleanup: bool = False,
     allow_empty_running_cleanup: bool = False,
 ) -> tuple[int, list[str], bool]:
-    if session.is_symlink() or not session.is_dir():
+    session = io_path(session)
+    if path_is_reparse_point(session) or not session.is_dir():
         return 0, [], False
     manifest = load_capture_session_manifest(manifest_path)
     if manifest is None or manifest.get("capture_directory") != session.name:
@@ -1048,7 +1071,7 @@ def _recover_stale_session(
         else:
             for artifact in (_manifest_log_path(manifest_path), manifest_path):
                 try:
-                    artifact.unlink(missing_ok=True)
+                    io_path(artifact).unlink(missing_ok=True)
                 except OSError as exc:
                     warnings.append(f"Could not remove stale session metadata file {artifact}: {exc}")
             return 0, warnings, True
@@ -1081,7 +1104,7 @@ def recover_stale_session_exact(
 ) -> tuple[int, list[str], bool]:
     """Recover one recorded session without scanning or choosing among sidecars."""
     try:
-        if session.parent.resolve() != manifest_path.parent.resolve():
+        if resolve_io_path(session.parent) != resolve_io_path(manifest_path.parent):
             return 0, [f"Recorded session metadata is not beside its capture directory: {manifest_path}"], False
     except OSError as exc:
         return 0, [f"Could not resolve recorded session recovery paths: {exc}"], False
@@ -1094,6 +1117,7 @@ def recover_stale_session_exact(
     )
 
 def recover_stale_sessions(output_root: Path) -> tuple[int, list[str]]:
+    output_root = io_path(output_root)
     if not output_root.is_dir():
         return 0, []
 

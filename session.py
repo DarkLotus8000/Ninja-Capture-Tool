@@ -2680,14 +2680,14 @@ class CaptureSession(LiveTrackingMixin):
                     log_removed = True
                     if self.log_path is not None:
                         try:
-                            self.log_path.unlink(missing_ok=True)
+                            common.io_path(self.log_path).unlink(missing_ok=True)
                         except OSError as exc:
                             log_removed = False
                             current_recovery_needed = True
                             self.log(f"WARNING: Could not remove the empty completed capture log: {exc}")
                     if log_removed and self.manifest_path is not None:
                         try:
-                            self.manifest_path.unlink(missing_ok=True)
+                            common.io_path(self.manifest_path).unlink(missing_ok=True)
                         except OSError as exc:
                             current_recovery_needed = True
                             self.log(f"WARNING: Could not remove the empty completed session metadata: {exc}")

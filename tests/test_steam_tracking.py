@@ -817,6 +817,7 @@ class SteamTrackingTests(NctTestBase):
 
     def test_official_patch_notes_combined_hotfix_and_platform_filter(self):
         html = """
+            <a href="https://[broken">Unrelated malformed link</a>
             <a href="/en/patch-notes/psn/99-0-0">Hotfix 99.0.0</a>
             <a href="https://other.invalid/en/patch-notes/pc/99-0-0">Hotfix 99.0.0</a>
             <a href="/en/patch-notes/pc/45-0-2">Hotfix 45.0.2 + 2.1</a>
