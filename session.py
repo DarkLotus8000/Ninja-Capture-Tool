@@ -211,7 +211,7 @@ def _rollback_session_creation(
         if artifact is None:
             continue
         try:
-            artifact.unlink(missing_ok=True)
+            common.io_path(artifact).unlink(missing_ok=True)
         except OSError as exc:
             errors.append(f"{label}: {exc}")
     return errors
@@ -303,8 +303,10 @@ def recover_recorded_capture_sessions(path: Path | None = None) -> tuple[int, in
         try:
             common.validate_existing_session_root(session_root, "Recorded capture session")
             common.validate_existing_session_root(manifest_path, "Recorded session metadata")
-            session_root = session_root.resolve()
-            manifest_path = manifest_path.resolve()
+            if common.path_is_reparse_point(session_root) or common.path_is_reparse_point(manifest_path):
+                raise RuntimeError("Recorded session or metadata path is a symbolic link, junction, or reparse point.")
+            session_root = common.resolve_io_path(session_root)
+            manifest_path = common.resolve_io_path(manifest_path)
         except (OSError, RuntimeError) as exc:
             keep(entry)
             warnings.append(
@@ -312,7 +314,7 @@ def recover_recorded_capture_sessions(path: Path | None = None) -> tuple[int, in
                 f"{session_root} ({exc})"
             )
             try:
-                unresolved_temp_parents.add(session_root.parent.resolve())
+                unresolved_temp_parents.add(common.resolve_io_path(session_root.parent))
             except OSError:
                 pass
             continue
@@ -615,8 +617,8 @@ class CaptureSession(LiveTrackingMixin):
         if manifest is None:
             raise RuntimeError(f"Capture session metadata is missing or invalid: {manifest_path}")
         entry: dict[str, object] = {
-            "session": str(session_root.resolve()),
-            "manifest": str(manifest_path.resolve()),
+            "session": common.display_path_text(common.resolve_io_path(session_root)),
+            "manifest": common.display_path_text(common.resolve_io_path(manifest_path)),
             "session_id": str(manifest["session_id"]),
         }
         if startup_pending is not None:
@@ -1703,7 +1705,7 @@ class CaptureSession(LiveTrackingMixin):
 
         if self.output_path is not None:
             interrupted, warnings = 0, []
-            if self.output_path.exists() or self.output_path.is_symlink():
+            if common.io_path(self.output_path).exists() or common.path_is_reparse_point(self.output_path):
                 interrupted, warnings, _ = common.recover_stale_session(self.output_path)
         else:
             interrupted, warnings = common.recover_stale_sessions(self.output_root)
@@ -1735,7 +1737,7 @@ class CaptureSession(LiveTrackingMixin):
         try:
             if self.output_path is not None:
                 session_id = common.allocate_session_identifier(self.output_path.parent)
-                existed_before_claim = self.output_path.exists() or self.output_path.is_symlink()
+                existed_before_claim = common.io_path(self.output_path).exists()
                 created_session = common.create_exact_session_directory(self.output_path)
                 session_directory_created_by_tool = not existed_before_claim
                 session_naming = "custom"
@@ -1904,11 +1906,11 @@ class CaptureSession(LiveTrackingMixin):
                 )
             except ValueError as exc:
                 raise RuntimeError(str(exc)) from None
-            current_session = self.session_root.resolve()
-            current_temp = self.temp_root.resolve() if self.temp_root is not None else (current_parent / ".temp").resolve()
-            if target == current_session or target.is_relative_to(current_session):
+            current_session = common.resolve_io_path(self.session_root)
+            current_temp = common.resolve_io_path(self.temp_root or current_parent / ".temp")
+            if common.io_path(target).is_relative_to(current_session):
                 raise RuntimeError("New session directory cannot be inside the current capture session.")
-            if target == current_temp or target.is_relative_to(current_temp):
+            if common.io_path(target).is_relative_to(current_temp):
                 raise RuntimeError("New session directory cannot be inside the current capture temporary directory.")
             metadata_root = target.parent
             if self.cli_args is not None and getattr(self.cli_args, "steam_base", None) is not None:
@@ -1925,7 +1927,7 @@ class CaptureSession(LiveTrackingMixin):
         self._start_warframe_status_query(announce_current=False)
         if text:
             session_id = common.allocate_session_identifier(metadata_root)
-            existed_before_claim = target.exists() or target.is_symlink()
+            existed_before_claim = common.io_path(target).exists()
             target = common.create_exact_session_directory(target)
             session_directory_created_by_tool = not existed_before_claim
             session_naming = "custom"
@@ -2022,7 +2024,7 @@ class CaptureSession(LiveTrackingMixin):
         settled = removed or marked > 0 or (
             post_manifest is not None
             and post_manifest.get("status") not in {"pending_rotation", "starting", "running"}
-        ) or (not session_root.exists() and not manifest_path.exists())
+        ) or (not common.io_path(session_root).exists() and not common.io_path(manifest_path).exists())
         if not settled:
             return False
 
@@ -2352,6 +2354,9 @@ class CaptureSession(LiveTrackingMixin):
                 seen_selected_process = False
                 absent_since = None
             if self.shutdown_requested.wait(0.25):
+                self._raise_reader_failure()
+                if self.end_reason is None:
+                    self.end_reason = "shutdown_requested"
                 return
 
     def _request_worker_shutdown(self, timeout: float) -> bool:

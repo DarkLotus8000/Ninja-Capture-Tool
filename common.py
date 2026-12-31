@@ -577,7 +577,7 @@ def path_is_reparse_point(path: Path) -> bool:
     except OSError:
         return io_path(path).is_symlink()
     attributes = int(getattr(info, "st_file_attributes", 0) or 0)
-    return io_path(path).is_symlink() or bool(attributes & int(getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)))
+    return stat.S_ISLNK(info.st_mode) or bool(attributes & int(getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)))
 
 def resolve_session_output_path(
     path: Path | str,
@@ -940,7 +940,7 @@ def reconcile_interrupted_session_manifest(
 
             for name in file_names:
                 path = current / name
-                if path.is_symlink():
+                if path_is_reparse_point(path):
                     warnings.append(f"Skipped symbolic link while reconciling interrupted capture metadata: {path}")
                     continue
                 relative = path.relative_to(content_root).as_posix()
@@ -978,7 +978,7 @@ def reconcile_interrupted_session_manifest(
     return recovered, warnings
 
 def load_capture_session_manifest(manifest_path: Path) -> dict[str, Any] | None:
-    if io_path(manifest_path).is_symlink() or not io_path(manifest_path).is_file():
+    if path_is_reparse_point(manifest_path) or not io_path(manifest_path).is_file():
         return None
     try:
         manifest = read_json_object(manifest_path)

@@ -1,4 +1,6 @@
 # Run from the project root with: py -B -m unittest discover -s tests
+import shutil
+
 from support import *
 
 class SessionTests(NctTestBase):
@@ -803,6 +805,29 @@ class SessionTests(NctTestBase):
             self.assertFalse(temp_root.exists())
             self.assertFalse(record_path.exists())
 
+    def test_recorded_recovery_handles_paths_beyond_max_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / ("a" * 140) / ("b" * 140)
+            session_root = root / "old"
+            common.io_path(session_root).mkdir(parents=True)
+            try:
+                options = dict(nct_config.DEFAULT_CONFIG, output_root=root, output_path=None)
+                log_path, manifest_path = common.session_artifact_paths(root, "old")
+                capture.initialize_session_manifest(session_root, options, manifest_path, status="starting")
+                with contextlib.closing(nct_session.SessionLogger(log_path)):
+                    pass
+                temp_root = common.prepare_capture_temp_root(root)
+                (common.io_path(temp_root) / "stale.part").write_bytes(b"partial")
+                record_path = Path(tmp) / "recovery.json"
+                entry = nct.CaptureSession._session_recovery_entry(session_root, manifest_path, startup_pending=True)
+                self.assertEqual(str(entry["session"]), common.display_path_text(common.resolve_io_path(session_root)))
+                common.atomic_write_json(record_path, {"version": 1, "sessions": [entry]})
+                self.assertEqual(nct_session.recover_recorded_capture_sessions(record_path), (0, 0, []))
+                for path in (session_root, log_path, manifest_path, temp_root, record_path):
+                    self.assertFalse(common.io_path(path).exists(), str(path))
+            finally:
+                shutil.rmtree(common.io_path(Path(tmp) / ("a" * 140)))
+
     def test_startup_pending_with_captured_payload_is_still_recovered_as_interrupted(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -934,6 +959,35 @@ class SessionTests(NctTestBase):
             archived = list(root.glob(".session-recovery.json.invalid-*"))
             self.assertEqual(len(archived), 2)
             self.assertTrue(any("preserved at" in warning for warning in warnings))
+
+    def test_recorded_recovery_does_not_follow_replaced_session_link(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            session = root / "old"
+            session.mkdir()
+            manifest_path = root / "old_session.json"
+            options = dict(nct_config.DEFAULT_CONFIG, output_root=root, output_path=None)
+            capture.initialize_session_manifest(session, options, manifest_path, status="starting")
+            entry = nct.CaptureSession._session_recovery_entry(session, manifest_path, startup_pending=True)
+            record_path = root / "recovery.json"
+            common.atomic_write_json(record_path, {"version": 1, "sessions": [entry]})
+            target = root / "replacement" / "old"
+            target.mkdir(parents=True)
+            # Replace both recorded paths while preserving the original manifest identity.
+            session.rmdir()
+            replacement_manifest = target.parent / manifest_path.name
+            manifest_path.rename(replacement_manifest)
+            try:
+                session.symlink_to(target, target_is_directory=True)
+                manifest_path.symlink_to(replacement_manifest)
+            except OSError as exc:
+                self.skipTest(f"Creating symbolic links is unavailable: {exc}")
+            interrupted, removed, warnings = nct_session.recover_recorded_capture_sessions(record_path)
+            self.assertEqual((interrupted, removed), (0, 0))
+            self.assertTrue(any("reparse point" in warning for warning in warnings))
+            self.assertTrue(target.is_dir())
+            self.assertEqual(common.read_json_object(replacement_manifest)["status"], "starting")
+            self.assertEqual(common.read_json_object(record_path)["sessions"], [entry])
 
     def test_recorded_session_recovery_rejects_entry_without_session_id(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1146,19 +1200,21 @@ class SessionTests(NctTestBase):
                     rotated_lock_states.append(not acquired)
 
             with contextlib.redirect_stdout(io.StringIO()):
-                addon.running()
-                writer = addon.store.begin("https://content.warframe.com/file.bin", 200, 3)
-                with mock.patch("builtins.print", side_effect=observe_worker_print):
-                    addon.request_session_rotation(new_session, new_manifest, "token")
-                    time.sleep(0.1)
-                    self.assertEqual(addon.store.session_root, old_session.resolve())
-                    writer.feed(b"abc")
-                    writer.feed(b"")
-                    thread = addon._rotation_thread
-                    self.assertIsNotNone(thread)
-                    thread.join(timeout=2.0)
-                    self.assertFalse(thread.is_alive())
-                    self.assertEqual(addon.store.session_root, new_session.resolve())
+                try:
+                    addon.running()
+                    writer = addon.store.begin("https://content.warframe.com/file.bin", 200, 3)
+                    with mock.patch("builtins.print", side_effect=observe_worker_print):
+                        addon.request_session_rotation(new_session, new_manifest, "token")
+                        time.sleep(0.1)
+                        self.assertEqual(addon.store.session_root, common.resolve_io_path(old_session))
+                        writer.feed(b"abc")
+                        writer.feed(b"")
+                        thread = addon._rotation_thread
+                        self.assertIsNotNone(thread)
+                        thread.join(timeout=2.0)
+                        self.assertFalse(thread.is_alive())
+                        self.assertEqual(addon.store.session_root, common.resolve_io_path(new_session))
+                finally:
                     addon.done()
             self.assertEqual(rotated_lock_states, [True])
 
@@ -1172,16 +1228,18 @@ class SessionTests(NctTestBase):
             capture.initialize_session_manifest(cancel_new, options, cancel_new_manifest, status="pending_rotation")
             cancelling_addon = capture.CaptureAddon(cancel_old, cancel_old_manifest, worker_protocol_enabled=True)
             with contextlib.redirect_stdout(io.StringIO()):
-                cancelling_addon.running()
-                writer = cancelling_addon.store.begin("https://content.warframe.com/large.bin", 200, 1024)
-                cancelling_addon.request_session_rotation(cancel_new, cancel_new_manifest, "cancel-token")
-                time.sleep(0.1)
-                thread = cancelling_addon._rotation_thread
-                self.assertIsNotNone(thread)
-                self.assertTrue(thread.is_alive())
-                cancelling_addon.done()
+                try:
+                    cancelling_addon.running()
+                    writer = cancelling_addon.store.begin("https://content.warframe.com/large.bin", 200, 1024)
+                    cancelling_addon.request_session_rotation(cancel_new, cancel_new_manifest, "cancel-token")
+                    time.sleep(0.1)
+                    thread = cancelling_addon._rotation_thread
+                    self.assertIsNotNone(thread)
+                    self.assertTrue(thread.is_alive())
+                finally:
+                    cancelling_addon.done()
                 self.assertFalse(thread.is_alive())
-                self.assertEqual(cancelling_addon.store.session_root, cancel_old.resolve())
+                self.assertEqual(cancelling_addon.store.session_root, common.resolve_io_path(cancel_old))
                 self.assertTrue(writer.failed)
 
     def test_session_rotation_refuses_cutover_when_old_manifest_cannot_flush(self) -> None:
@@ -1202,14 +1260,16 @@ class SessionTests(NctTestBase):
                 contextlib.redirect_stdout(output),
                 mock.patch.object(addon.store, "flush_manifest", return_value=False),
             ):
-                addon.running()
-                addon.request_session_rotation(new_session, new_manifest, "token")
-                thread = addon._rotation_thread
-                self.assertIsNotNone(thread)
-                thread.join(timeout=2.0)
-                self.assertFalse(thread.is_alive())
-                self.assertEqual(addon.store.session_root, old_session.resolve())
-                addon.done()
+                try:
+                    addon.running()
+                    addon.request_session_rotation(new_session, new_manifest, "token")
+                    thread = addon._rotation_thread
+                    self.assertIsNotNone(thread)
+                    thread.join(timeout=2.0)
+                    self.assertFalse(thread.is_alive())
+                    self.assertEqual(addon.store.session_root, common.resolve_io_path(old_session))
+                finally:
+                    addon.done()
             message = common.parse_worker_message(output.getvalue().splitlines()[-1])
             self.assertEqual(message["type"], "rotation_failed")
             self.assertIn("flush the current capture session metadata", str(message["error"]))
@@ -1338,7 +1398,7 @@ class SessionTests(NctTestBase):
             original_unlink = Path.unlink
 
             def windows_style_unlink(path: Path, *args, **kwargs):
-                if path == log_path and logger._file is not None:
+                if path == common.io_path(log_path) and logger._file is not None:
                     raise PermissionError("simulated Windows sharing violation")
                 return original_unlink(path, *args, **kwargs)
 
@@ -1656,7 +1716,7 @@ class SessionTests(NctTestBase):
         session.process = SimpleNamespace(poll=mock.Mock(side_effect=[None, None, 0]), returncode=0)
         with (
             mock.patch.object(nct_runtime, "running_process_names", side_effect=[set(), set()]),
-            mock.patch.object(nct.time, "sleep"),
+            mock.patch.object(session.shutdown_requested, "wait", return_value=False),
             mock.patch.object(session, "log") as log,
         ):
             session.wait()
@@ -1675,8 +1735,8 @@ class SessionTests(NctTestBase):
         session.process = SimpleNamespace(poll=mock.Mock(return_value=None))
         with (
             mock.patch.object(nct_runtime, "running_process_names", side_effect=[{"launcher.exe"}, set(), set()]),
-            mock.patch.object(nct.time, "monotonic", side_effect=[100.0, 101.0]),
-            mock.patch.object(nct.time, "sleep"),
+            mock.patch.object(nct_session, "time", SimpleNamespace(monotonic=mock.Mock(side_effect=[100.0, 101.0]))),
+            mock.patch.object(session.shutdown_requested, "wait", return_value=False),
             mock.patch.object(session, "log") as log,
         ):
             session.wait()
@@ -1699,12 +1759,38 @@ class SessionTests(NctTestBase):
                 "running_process_names",
                 side_effect=[{"launcher.exe"}, set(), {"warframe.x64.exe"}, set(), set()],
             ),
-            mock.patch.object(nct.time, "monotonic", side_effect=[100.0, 200.0, 215.0]),
-            mock.patch.object(nct.time, "sleep"),
+            mock.patch.object(nct_session, "time", SimpleNamespace(monotonic=mock.Mock(side_effect=[100.0, 200.0, 215.0]))),
+            mock.patch.object(session.shutdown_requested, "wait", return_value=False),
             mock.patch.object(session, "log") as log,
         ):
             session.wait()
         log.assert_called_once_with("[Stopping] Selected processes remained absent for 15 seconds.")
+
+    def test_stop_on_exit_preserves_shutdown_reason_when_poll_wait_is_interrupted(self) -> None:
+        options = dict(nct_config.DEFAULT_CONFIG, stop_on_exit=True, output_root=Path("C:/output"), output_path=None)
+        for reader_failure in (False, True):
+            with self.subTest(reader_failure=reader_failure):
+                session = nct.CaptureSession(options)
+                session.process = SimpleNamespace(poll=mock.Mock(return_value=None))
+
+                def interrupt_wait(timeout):
+                    if reader_failure:
+                        session.reader_failure = OSError("pipe closed")
+                        session.reader_failed.set()
+                    session.shutdown_requested.set()
+                    return True
+
+                with (
+                    mock.patch.object(nct_runtime, "running_process_names", return_value={"launcher.exe"}),
+                    mock.patch.object(session.shutdown_requested, "wait", side_effect=interrupt_wait),
+                ):
+                    if reader_failure:
+                        with self.assertRaisesRegex(RuntimeError, "Capture worker communication failed: pipe closed"):
+                            session.wait()
+                        self.assertTrue(session.failed)
+                    else:
+                        session.wait()
+                        self.assertEqual(session.end_reason, "shutdown_requested")
 
     def test_console_close_cleanup_suppresses_console_summary_but_keeps_log(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -2652,7 +2738,7 @@ class SessionTests(NctTestBase):
                 interrupted, warnings = common.recover_stale_sessions(root)
             self.assertEqual((interrupted, warnings), (1, []))
             # Only the file absent from metadata is hashed during reconciliation.
-            hash_file.assert_called_once_with(orphan)
+            hash_file.assert_called_once_with(common.io_path(orphan))
             recovered = common.read_json_object(manifest_path)
             self.assertEqual(recovered["status"], "interrupted")
             self.assertEqual(recovered["recovered_files"], 1)
