@@ -569,6 +569,38 @@ class SessionTests(NctTestBase):
             assert session.logger is not None
             session.logger.close()
 
+    def test_new_capture_keeps_locked_previous_workspace_for_later_recovery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            previous = root / "previous"
+            previous.mkdir()
+            workspace = common.prepare_capture_temp_root(previous)
+            (workspace / "stale.part").write_bytes(b"partial")
+            entry = {
+                "session": str((previous / "old").resolve()),
+                "manifest": str((previous / "old_session.json").resolve()),
+                "session_id": "1" * 32,
+            }
+            record = nct_session._SESSION_RECOVERY_FILE
+            common.atomic_write_json(record, {"version": 1, "sessions": [entry]})
+            options = dict(nct_config.DEFAULT_CONFIG, output_root=root / "new", output_path=None)
+            session = nct.CaptureSession(options)
+            with (
+                mock.patch.object(common, "_remove_owned_capture_temp", side_effect=PermissionError("locked")),
+                mock.patch.object(common, "prepare_runtime_state_directory"),
+                mock.patch.object(nct_runtime, "ensure_mitmproxy_ca_trusted", return_value=False),
+                mock.patch.object(session, "_start_worker"),
+                mock.patch.object(session, "_wait_for_worker_ready"),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                session.start()
+                self.assertIn(entry, common.read_json_object(record)["sessions"])
+                session.cleanup()
+            self.assertEqual(common.read_json_object(record)["sessions"], [entry])
+            self.assertEqual(nct_session.recover_recorded_capture_sessions(), (0, 0, []))
+            self.assertFalse(workspace.exists())
+            self.assertFalse(record.exists())
+
     def test_session_start_silently_removes_marker_only_temp_from_normal_previous_close(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -698,7 +730,7 @@ class SessionTests(NctTestBase):
 
             with (
                 mock.patch.object(capture, "initialize_session_manifest", side_effect=OSError("manifest unavailable")),
-                mock.patch.object(nct.shutil, "rmtree", side_effect=OSError("directory busy")),
+                mock.patch.object(Path, "rmdir", side_effect=OSError("directory busy")),
                 self.assertRaisesRegex(RuntimeError, "manifest unavailable.*directory busy"),
             ):
                 session._prepare_rotation_target("broken")
@@ -1460,6 +1492,34 @@ class SessionTests(NctTestBase):
             self.assertIn("[Failed] Capture ended.", log)
             self.assertIn("ERROR: proxy worker exited unexpectedly", log)
 
+    def test_empty_session_cleanup_never_deletes_late_payload(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            session = Path(tmp) / "capture"
+            session.mkdir()
+            self.assertFalse(common.session_has_payload(session))
+            late = session / "late.bin"
+            late.write_bytes(b"retain")
+            for remove_root in (True, False):
+                with self.assertRaises(OSError):
+                    common.remove_empty_capture_session_directory(session, remove_root=remove_root)
+                self.assertEqual(late.read_bytes(), b"retain")
+
+    def test_recovery_skips_completed_payload_without_reloading_manifest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            session = root / "complete"
+            session.mkdir()
+            options = dict(nct_config.DEFAULT_CONFIG, output_root=root, output_path=None)
+            _, path = self.make_sidecar_session_metadata(session, options)
+            manifest = common.read_json_object(path)
+            manifest.update(status="completed", captured_files=1)
+            common.atomic_write_json(path, manifest)
+            with mock.patch.object(common, "load_capture_session_manifest", wraps=common.load_capture_session_manifest) as load, \
+                    mock.patch.object(common, "session_has_payload") as scan:
+                self.assertEqual(common.recover_stale_sessions(root), (0, []))
+                load.assert_called_once()
+                scan.assert_not_called()
+
     def test_temp_cleanup_failure_is_recorded_as_session_warning(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -1480,11 +1540,31 @@ class SessionTests(NctTestBase):
             self.assertEqual(manifest["cleanup_errors"], 1)
             self.assertEqual(manifest["status"], "completed_with_warnings")
             self.assertTrue(temporary.exists())
+            self.assertTrue(nct_session._SESSION_RECOVERY_FILE.exists())
+            self.assertEqual(nct_session.recover_recorded_capture_sessions(), (0, 0, []))
+            self.assertFalse(temporary.exists())
             self.assertFalse(nct_session._SESSION_RECOVERY_FILE.exists())
             self.assertIn(
                 "WARNING: Could not remove temporary capture data: locked",
                 session.log_path.read_text(encoding="utf-8"),
             )
+
+    def test_unreadable_manifest_does_not_prevent_shutdown_or_replace_recovery_record(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            options = dict(nct_config.DEFAULT_CONFIG, output_root=root, output_path=None)
+            session = nct.CaptureSession(options)
+            session.session_root = common.create_session_directory(root)
+            session.log_path, session.manifest_path = common.session_artifact_paths(root, session.session_root.name)
+            capture.initialize_session_manifest(session.session_root, options, session.manifest_path)
+            session._write_session_recovery_record()
+            record = nct_session._SESSION_RECOVERY_FILE
+            original = record.read_bytes()
+            session.manifest_path.write_bytes(b"{")
+            session.request_console_shutdown()
+            session.cleanup()
+            self.assertTrue(session.shutdown_complete.is_set())
+            self.assertEqual(record.read_bytes(), original)
 
     def test_cleanup_keeps_recovery_record_when_session_finalization_fails(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

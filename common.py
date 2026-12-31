@@ -707,6 +707,8 @@ def prepare_output_directory(output_root: Path) -> int:
     ensure_directory_writable(output_root, "Output directory")
     return shutil.disk_usage(io_path(output_root)).free
 
+_CAPTURE_TEMP_MARKER_TEXT = "Ninja Capture Tool temporary workspace\n"
+
 def _capture_temp_marker(temp_root: Path) -> Path:
     return temp_root / ".nct-owned"
 
@@ -715,8 +717,9 @@ def _capture_temp_is_owned(temp_root: Path) -> bool:
     if path_is_reparse_point(temp_root) or not temp_root.is_dir() or path_is_reparse_point(marker) or not marker.is_file():
         return False
     try:
-        return marker.read_text(encoding="ascii") == "Ninja Capture Tool temporary workspace\n"
-    except OSError:
+        with marker.open("r", encoding="ascii") as file:
+            return file.read(len(_CAPTURE_TEMP_MARKER_TEXT) + 1) == _CAPTURE_TEMP_MARKER_TEXT
+    except (OSError, UnicodeError):
         return False
 
 def clear_stale_capture_temp(output_root: Path) -> bool:
@@ -746,7 +749,7 @@ def clear_stale_capture_temp(output_root: Path) -> bool:
         had_stale_payload = True
 
     try:
-        shutil.rmtree(temp_root)
+        _remove_owned_capture_temp(temp_root)
     except OSError as exc:
         raise RuntimeError(f"Could not remove stale temporary capture data from {temp_root}: {exc}") from exc
     return had_stale_payload
@@ -763,7 +766,7 @@ def prepare_capture_temp_root(output_root: Path) -> Path:
     try:
         temp_root.mkdir()
         created = True
-        _capture_temp_marker(temp_root).write_text("Ninja Capture Tool temporary workspace\n", encoding="ascii")
+        _capture_temp_marker(temp_root).write_text(_CAPTURE_TEMP_MARKER_TEXT, encoding="ascii")
     except OSError as exc:
         if created:
             shutil.rmtree(temp_root, ignore_errors=True)
@@ -776,7 +779,30 @@ def remove_capture_temp_root(temp_root: Path) -> None:
         return
     if not _capture_temp_is_owned(temp_root):
         raise RuntimeError(f"Refusing to remove unowned temporary capture path: {temp_root}")
-    shutil.rmtree(temp_root)
+    _remove_owned_capture_temp(temp_root)
+
+def _remove_owned_capture_temp(temp_root: Path) -> None:
+    # Keep proof of ownership until all partial downloads are gone.
+    marker = _capture_temp_marker(temp_root)
+    identity = temp_root.stat()
+    with os.scandir(temp_root) as entries:
+        for entry in entries:
+            path = Path(entry.path)
+            if path == marker:
+                continue
+            if entry.is_dir(follow_symlinks=False):
+                shutil.rmtree(path)
+            else:
+                path.unlink(missing_ok=True)
+    marker.unlink()
+    try:
+        temp_root.rmdir()
+    except OSError:
+        # Windows can briefly retain directory handles after the last unlink.
+        if not path_is_reparse_point(temp_root) and os.path.samestat(identity, temp_root.stat()):
+            with marker.open("x", encoding="ascii") as file:
+                file.write(_CAPTURE_TEMP_MARKER_TEXT)
+        raise
 
 def session_artifact_paths(metadata_root: Path, session_id: str) -> tuple[Path, Path]:
     return (
@@ -1019,19 +1045,23 @@ def remove_empty_capture_session_directory(session: Path, *, remove_root: bool) 
     session = io_path(session)
     if path_is_reparse_point(session):
         raise OSError(f"Refusing to remove a linked capture directory: {display_path_text(session)}")
-    if remove_root:
-        shutil.rmtree(session)
-        return
-    if not session.is_dir():
-        return
-    for directory, _, _ in os.walk(session, topdown=False):
-        current = Path(directory)
-        if current == session:
-            continue
-        try:
-            current.rmdir()
-        except OSError:
-            pass
+    # A late file must prevent cleanup even after a previous empty check.
+    pending = [session]
+    directories = []
+    while pending:
+        current = pending.pop()
+        directories.append(current)
+        with os.scandir(current) as entries:
+            for entry in entries:
+                if not entry.is_dir(follow_symlinks=False) or (
+                    os.name == "nt" and entry.stat(follow_symlinks=False).st_file_attributes
+                    & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                ):
+                    raise OSError(f"Capture directory is no longer empty: {display_path_text(session)}")
+                pending.append(Path(entry.path))
+    for directory in reversed(directories):
+        if remove_root or directory != session:
+            directory.rmdir()
 
 def session_has_payload(session: Path) -> bool:
     root = io_path(session)
@@ -1170,6 +1200,7 @@ def recover_stale_sessions(output_root: Path) -> tuple[int, list[str]]:
     warnings: list[str] = []
     manifests_by_directory: dict[str, list[Path]] = {}
     directory_names: dict[str, str] = {}
+    candidates = set()
     for manifest_path in output_root.glob("*_session.json"):
         manifest = load_capture_session_manifest(manifest_path)
         if manifest is None:
@@ -1178,6 +1209,11 @@ def recover_stale_sessions(output_root: Path) -> tuple[int, list[str]]:
         key = capture_directory.casefold()
         manifests_by_directory.setdefault(key, []).append(manifest_path)
         directory_names[key] = capture_directory
+        if manifest["status"] in {"starting", "running", "pending_rotation"} or (
+            manifest["status"] in {"completed", "aborted"} and not manifest["captured_files"]
+            and not manifest["files"] and not manifest["conflicts"]
+        ):
+            candidates.add(key)
 
     for key, manifest_paths in manifests_by_directory.items():
         capture_directory = directory_names[key]
@@ -1186,6 +1222,8 @@ def recover_stale_sessions(output_root: Path) -> tuple[int, list[str]]:
             warnings.append(
                 f"Multiple session manifests refer to the same capture directory {session}; recovery was skipped to avoid choosing the wrong metadata."
             )
+            continue
+        if key not in candidates:
             continue
         marked, child_warnings, _ = _recover_stale_session(session, manifest_paths[0])
         interrupted += marked

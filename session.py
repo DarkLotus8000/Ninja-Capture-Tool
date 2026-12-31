@@ -230,7 +230,9 @@ def _archive_session_recovery_file(path: Path, label: str) -> Path:
     path.rename(archived)
     return archived
 
-def recover_recorded_capture_sessions(path: Path | None = None) -> tuple[int, int, list[str]]:
+def recover_recorded_capture_sessions(
+    path: Path | None = None, *, carry_over: list[object] | None = None,
+) -> tuple[int, int, list[str]]:
     """Recover every exact session path recorded by a previous interrupted Ninja Capture Tool run."""
     path = _session_recovery_path() if path is None else path
     if not path.exists():
@@ -437,6 +439,8 @@ def recover_recorded_capture_sessions(path: Path | None = None) -> tuple[int, in
             )
 
     entries_for_next_launch: list[object] = [*remaining, *malformed_unarchived]
+    if carry_over is not None:
+        carry_over.extend(entries_for_next_launch)
     if entries_for_next_launch:
         try:
             common.atomic_write_json(path, {"version": 1, "sessions": entries_for_next_launch})
@@ -523,7 +527,7 @@ class CaptureSession(LiveTrackingMixin):
         self.rotation_lock = threading.Lock()
         self.pending_rotation: dict[str, object] | None = None
         self.deferred_rotation_cleanup: list[dict[str, object]] = []
-        self.unresolved_session_recovery: list[dict[str, object]] = []
+        self.unresolved_session_recovery: list[object] = []
         self.restart_prompt_state: str | None = None
         self.restart_prompt_text = ""
         self.restart_prompt_previous_suppression = False
@@ -626,7 +630,7 @@ class CaptureSession(LiveTrackingMixin):
         return entry
 
     @staticmethod
-    def _append_unique_recovery_entry(entries: list[dict[str, object]], entry: dict[str, object]) -> None:
+    def _append_unique_recovery_entry(entries: list[object], entry: dict[str, object]) -> None:
         if entry not in entries:
             entries.append(entry)
 
@@ -636,10 +640,8 @@ class CaptureSession(LiveTrackingMixin):
             self._append_unique_recovery_entry(self.unresolved_session_recovery, entry)
 
     def _write_session_recovery_record(self, *, include_current: bool = True) -> None:
-        entries: list[dict[str, object]] = []
         with self.rotation_lock:
-            for entry in self.unresolved_session_recovery:
-                self._append_unique_recovery_entry(entries, entry)
+            entries = self.unresolved_session_recovery.copy()
             pending = self.pending_rotation
             deferred = list(self.deferred_rotation_cleanup)
             current_root = self.session_root
@@ -1691,7 +1693,9 @@ class CaptureSession(LiveTrackingMixin):
         self._start_steam_status_query(announce_current=True, content_update=False)
         self._schedule_next_live_check()
 
-        recorded_interrupted, recorded_removed, recorded_warnings = recover_recorded_capture_sessions()
+        recorded_interrupted, recorded_removed, recorded_warnings = recover_recorded_capture_sessions(
+            carry_over=self.unresolved_session_recovery,
+        )
         if recorded_removed:
             print(f"[Recovery] Removed {recorded_removed} empty capture session{'s' if recorded_removed != 1 else ''} left by the previous run.")
         if recorded_interrupted:
@@ -2588,7 +2592,7 @@ class CaptureSession(LiveTrackingMixin):
                 # the next launch handle the still-running session as interrupted.
                 try:
                     self._write_session_recovery_record(include_current=True)
-                except OSError as exc:
+                except (OSError, RuntimeError) as exc:
                     self.log(f"WARNING: Could not update session recovery data for the next launch: {exc}")
                 self.log(
                     "WARNING: Capture worker is still shutting down; cleanup will be retried before exit."
@@ -2641,6 +2645,7 @@ class CaptureSession(LiveTrackingMixin):
                 try:
                     common.remove_capture_temp_root(self.temp_root)
                 except Exception as exc:
+                    current_recovery_needed = True
                     self.log(f"WARNING: Could not remove temporary capture data: {exc}")
                     if finalized_manifest is not None and self.manifest_path is not None:
                         try:
@@ -2693,8 +2698,9 @@ class CaptureSession(LiveTrackingMixin):
                             self.log(f"WARNING: Could not remove the empty completed session metadata: {exc}")
 
             try:
-                self._write_session_recovery_record(include_current=current_recovery_needed)
-            except OSError as exc:
+                if self.session_root is not None or self.unresolved_session_recovery:
+                    self._write_session_recovery_record(include_current=current_recovery_needed)
+            except (OSError, RuntimeError) as exc:
                 self.log(f"WARNING: Could not update session recovery data for the next launch: {exc}")
             else:
                 with self.rotation_lock:

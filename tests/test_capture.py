@@ -1441,6 +1441,41 @@ class CaptureTests(NctTestBase):
             self.assertEqual((interrupted, warnings), (1, []))
             self.assertEqual(payload.read_bytes(), b"real payload")
 
+    def test_locked_partial_keeps_ownership_for_next_launch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            workspace = common.prepare_capture_temp_root(root)
+            directory = workspace / "OpenWF"
+            directory.mkdir()
+            (directory / "locked.part").write_bytes(b"pending")
+            with mock.patch.object(common.shutil, "rmtree", side_effect=PermissionError("locked")):
+                with self.assertRaisesRegex(RuntimeError, "locked"):
+                    common.clear_stale_capture_temp(root)
+            self.assertTrue(common._capture_temp_is_owned(workspace))
+            self.assertTrue(common.clear_stale_capture_temp(root))
+            self.assertFalse(workspace.exists())
+
+    def test_locked_empty_workspace_remains_recoverable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            workspace = common.prepare_capture_temp_root(root)
+            with mock.patch.object(Path, "rmdir", side_effect=PermissionError("locked")):
+                with self.assertRaisesRegex(PermissionError, "locked"):
+                    common.remove_capture_temp_root(workspace)
+            self.assertTrue(common._capture_temp_is_owned(workspace))
+            self.assertFalse(common.clear_stale_capture_temp(root))
+            self.assertFalse(workspace.exists())
+
+    def test_invalid_temp_marker_is_treated_as_unowned(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            workspace = common.prepare_capture_temp_root(root)
+            marker = workspace / ".nct-owned"
+            marker.write_bytes(b"\xff")
+            with self.assertRaisesRegex(RuntimeError, "not a Ninja Capture Tool workspace"):
+                common.clear_stale_capture_temp(root)
+            self.assertEqual(marker.read_bytes(), b"\xff")
+
     def test_stale_capture_temp_cleanup_removes_owned_workspace(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
