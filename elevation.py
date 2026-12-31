@@ -13,7 +13,7 @@ import time
 import uuid
 import xml.etree.ElementTree as ET
 from ctypes import wintypes
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 import instance_lock
 from common import (
@@ -617,6 +617,7 @@ def launch_via_elevation_task(argv: list[str], *, task_installed: bool = False) 
         # a delayed older task cannot overwrite a newer request's acknowledgement.
         deadline = time.monotonic() + ELEVATION_HANDOFF_TIMEOUT_SECONDS
         last_error: BaseException | None = None
+        restore_console = _hide_source_launcher_console()
         try:
             while time.monotonic() < deadline:
                 if _raise_for_elevation_ack(_matching_elevation_ack(request_id)):
@@ -653,6 +654,8 @@ def launch_via_elevation_task(argv: list[str], *, task_installed: bool = False) 
         finally:
             clear_elevation_request(request_id)
             clear_elevation_ack(request_id)
+            if restore_console is not None:
+                restore_console()
 
         if last_error is not None:
             raise RuntimeError(
@@ -682,6 +685,57 @@ class _ShellExecuteInfoW(ctypes.Structure):
         ("hIcon", wintypes.HANDLE),
         ("hProcess", wintypes.HANDLE),
     ]
+
+def _hide_source_launcher_console():
+    # A double-clicked .py file owns a console shared only with py.exe.
+    # Do not hide a CMD/PowerShell window that the user launched us from.
+    if getattr(sys, "frozen", False):
+        return None
+    try:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        kernel32.GetConsoleProcessList.argtypes = [ctypes.POINTER(wintypes.DWORD), wintypes.DWORD]
+        kernel32.GetConsoleProcessList.restype = wintypes.DWORD
+        kernel32.GetConsoleWindow.restype = wintypes.HWND
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.QueryFullProcessImageNameW.argtypes = [
+            wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD),
+        ]
+        kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        user32.IsWindowVisible.argtypes = [wintypes.HWND]
+        user32.IsWindowVisible.restype = wintypes.BOOL
+        user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+        user32.ShowWindow.restype = wintypes.BOOL
+
+        window = kernel32.GetConsoleWindow()
+        if not window or not user32.IsWindowVisible(window):
+            return None
+        processes = (wintypes.DWORD * 3)()
+        count = kernel32.GetConsoleProcessList(processes, len(processes))
+        if count not in {1, 2} or os.getpid() not in processes[:count]:
+            return None
+        for pid in processes[:count]:
+            if pid == os.getpid():
+                continue
+            handle = kernel32.OpenProcess(0x1000, False, pid)
+            if not handle:
+                return None
+            try:
+                image = ctypes.create_unicode_buffer(32768)
+                length = wintypes.DWORD(len(image))
+                if not kernel32.QueryFullProcessImageNameW(handle, 0, image, ctypes.byref(length)):
+                    return None
+                if PureWindowsPath(image.value).name.casefold() != "py.exe":
+                    return None
+            finally:
+                kernel32.CloseHandle(handle)
+
+        user32.ShowWindow(window, 0)
+        return lambda: user32.ShowWindow(window, 5)
+    except (AttributeError, OSError, ValueError):
+        return None
 
 def run_elevated_and_wait(argv: list[str], *, show_window: bool = False) -> int:
     if os.environ.get(RELEASE_BUILD_ENV) == "1":
@@ -718,6 +772,7 @@ def run_elevated_and_wait(argv: list[str], *, show_window: bool = False) -> int:
     if not info.hProcess:
         raise RuntimeError("Could not obtain the elevated Ninja Capture Tool process handle.")
 
+    restore_console = _hide_source_launcher_console() if show_window else None
     try:
         wait_result = kernel32.WaitForSingleObject(info.hProcess, 0xFFFFFFFF)  # INFINITE
         if wait_result not in {0, 0x80}:  # WAIT_OBJECT_0 / WAIT_ABANDONED
@@ -728,4 +783,6 @@ def run_elevated_and_wait(argv: list[str], *, show_window: bool = False) -> int:
         return int(exit_code.value)
     finally:
         kernel32.CloseHandle(info.hProcess)
+        if restore_console is not None:
+            restore_console()
 

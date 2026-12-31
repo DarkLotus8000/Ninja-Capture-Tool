@@ -81,6 +81,7 @@ RELEASE_SOURCE_FILES = (
     "runtime.py",
     "session.py",
     "check_steam.py",
+    "steam_transport.py",
     "update.py",
     "windows_proxy.py",
     "data/favicon.ico",
@@ -653,7 +654,7 @@ def validate_pe_x64(executable: Path) -> None:
         if len(machine_bytes) != 2 or struct.unpack("<H", machine_bytes)[0] != 0x8664:
             raise RuntimeError("Built executable is not Windows x64.")
 
-def smoke_test_steam_worker_import(executable: Path, environment: dict[str, str]) -> None:
+def smoke_test_steam_worker(executable: Path, environment: dict[str, str]) -> None:
     result = _run_tracked_build_process(
         [str(executable), STEAM_QUERY_WORKER_SMOKE_ARGUMENT],
         capture_output=True,
@@ -673,7 +674,7 @@ def smoke_test_steam_worker_import(executable: Path, environment: dict[str, str]
         payload = json.loads(tagged[-1]) if tagged else None
     except json.JSONDecodeError:
         payload = None
-    if result.returncode != 0 or payload != {"ok": True, "smoke": "steam-import"}:
+    if result.returncode != 0 or payload != {"ok": True, "smoke": "steam-websocket"}:
         details = result.stderr.strip() or result.stdout.strip() or "No tagged Steam worker result was produced."
         raise RuntimeError(f"Standalone Steam worker smoke test failed:\n{details}")
 
@@ -699,7 +700,7 @@ def smoke_test(executable: Path) -> None:
         if result.returncode != 0 or expected not in result.stdout:
             details = result.stderr.strip() or result.stdout.strip() or "No output was produced."
             raise RuntimeError(f"Standalone executable smoke test failed for {' '.join(arguments)}:\n{details}")
-    smoke_test_steam_worker_import(executable, environment)
+    smoke_test_steam_worker(executable, environment)
 
 def smoke_test_frozen_capture(executable: Path) -> None:
     environment = release_build_environment()
@@ -808,7 +809,7 @@ def collect_third_party_licenses(stage: Path) -> None:
 
     missing: list[str] = []
     distributions: dict[str, importlib.metadata.Distribution] = {}
-    for root_name in ("mitmproxy", "pysteam-client", "pefile", "capstone", "google-crc32c", "pycurl"):
+    for root_name in ("mitmproxy", "pysteam-client", "pefile", "capstone", "google-crc32c", "pycurl", "wsproto"):
         extras = frozenset({"client"}) if root_name == "pysteam-client" else frozenset()
         for distribution in dependency_closure(root_name, extras=extras):
             key = normalized_distribution_name(distribution.metadata["Name"] or "")

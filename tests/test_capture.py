@@ -3217,6 +3217,7 @@ class CaptureTests(NctTestBase):
                 "capstone==5.0.9",
                 "google-crc32c==1.9.1",
                 "pycurl==7.49.1",
+                "wsproto==1.3.2",
             ],
         )
 

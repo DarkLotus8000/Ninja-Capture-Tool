@@ -815,7 +815,7 @@ class BuildReleaseTests(NctTestBase):
 
     def test_release_executable_smoke_checks_are_headless(self) -> None:
         normal_output = f"Ninja Capture Tool v{common.display_version()}\nCapture Warframe CDN responses\n"
-        smoke_output = steam_tracking.STEAM_QUERY_RESULT_PREFIX + json.dumps({"ok": True, "smoke": "steam-import"}) + "\n"
+        smoke_output = steam_tracking.STEAM_QUERY_RESULT_PREFIX + json.dumps({"ok": True, "smoke": "steam-websocket"}) + "\n"
 
         def run(command, **kwargs):
             output = smoke_output if command[1:] == [steam_tracking.STEAM_QUERY_WORKER_SMOKE_ARGUMENT] else normal_output

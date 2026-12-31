@@ -9,6 +9,7 @@ import struct
 import subprocess
 import sys
 import threading
+import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable
@@ -18,6 +19,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import common
+import steam_transport
 
 WARFRAME_VERSION_URL = "https://www.warframe.com/en/patch-notes"
 WARFRAME_STEAM_APP_ID = 230410
@@ -202,7 +204,10 @@ def summarize_steam_live_query_error(error: str | None) -> str:
     if "timed out" in lowered or "timeout" in lowered:
         return "query timed out"
     if "anonymous steam login failed" in lowered:
-        return "anonymous Steam login failed"
+        match = re.search(r"anonymous Steam login failed \(([^()]+)\)", text, re.I)
+        return f"anonymous Steam login failed: {match[1]}" if match else "anonymous Steam login failed"
+    if "steam websocket" in lowered or "steam connection directory" in lowered:
+        return "Steam WebSocket connection failed"
     if "access token" in lowered:
         return "Steam access token unavailable"
     if "worker" in lowered and ("tagged result" in lowered or "invalid json" in lowered or "invalid result schema" in lowered):
@@ -332,11 +337,11 @@ def query_steam_public_manifest(
 ) -> dict[str, object]:
     """Query Valve's Steam network directly through anonymous Steam product info (PICS)."""
     try:
-        from steam.client import SteamClient
+        from gevent import Timeout
     except ImportError as exc:
         raise RuntimeError(f"pysteam-client[client] {common.STEAM_CLIENT_VERSION} is required for live Steam manifest queries") from exc
 
-    request_timeout = max(1, int(round(timeout)))
+    deadline = time.monotonic() + timeout
 
     def report(stage: str) -> None:
         if progress is not None:
@@ -357,17 +362,46 @@ def query_steam_public_manifest(
     stage = "client initialization"
     try:
         report(stage)
-        client = SteamClient()
-
-        stage = "anonymous login"
+        stage = "Steam connection directory"
         report(stage)
-        result = client.anonymous_login()
-        try:
-            result_code = int(result)
-        except (TypeError, ValueError):
-            result_code = int(getattr(result, "value", 0))
-        if result_code != 1:
-            raise RuntimeError(f"anonymous Steam login failed ({result})")
+        servers = steam_transport.discover_steam_websocket_servers(min(5.0, timeout))
+        login_error = None
+        for attempt in range(min(2, len(servers))):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Steam live query timed out") from login_error
+            stage = "client initialization"
+            report(stage)
+            try:
+                client = steam_transport.create_steam_websocket_client([servers[attempt]], min(5.0, remaining))
+            except ImportError as exc:
+                raise RuntimeError(f"pysteam-client[client] {common.STEAM_CLIENT_VERSION} or WebSocket dependency missing: {exc}") from exc
+            stage = "anonymous login"
+            report(stage)
+            try:
+                with Timeout(min(12.0, remaining), TimeoutError("Steam WebSocket login timed out")):
+                    result = client.anonymous_login()
+            except TimeoutError as exc:
+                login_error = exc
+            else:
+                result_code = int(result)
+                if result_code == 1:
+                    break
+                name = getattr(result, "name", "EResult")
+                detail = client.connection.error
+                login_error = RuntimeError(f"anonymous Steam login failed ({name}, {result_code})" + (f": {detail}" if detail else ""))
+                if result_code not in {2, 3, 10, 16, 20, 35, 38, 48}:
+                    raise login_error
+            client.disconnect()
+            client = None
+        else:
+            raise login_error
+
+        def remaining_timeout() -> int:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Steam live query timed out")
+            return max(1, math.ceil(remaining))
 
         # Warframe's public app info normally needs no access token. Avoid the
         # extra PICS token request unless Valve explicitly marks the response as
@@ -378,7 +412,7 @@ def query_steam_public_manifest(
             client.get_product_info(
                 apps=[WARFRAME_STEAM_APP_ID],
                 auto_access_tokens=False,
-                timeout=request_timeout,
+                timeout=remaining_timeout(),
             )
         )
         if app_data.get("_missing_token"):
@@ -388,7 +422,7 @@ def query_steam_public_manifest(
                 client.get_product_info(
                     apps=[WARFRAME_STEAM_APP_ID],
                     auto_access_tokens=True,
-                    timeout=request_timeout,
+                    timeout=remaining_timeout(),
                 )
             )
             if app_data.get("_missing_token"):
@@ -397,19 +431,14 @@ def query_steam_public_manifest(
         stage = "manifest parsing"
         report(stage)
         return _steam_manifest_from_app_data(app_data, source_kind="live")
-    except RuntimeError as exc:
-        raise RuntimeError(f"{stage}: {exc}") from exc
+    except Timeout as exc:
+        raise RuntimeError(f"{stage}: Steam live query timed out") from exc
     except Exception as exc:
         raise RuntimeError(f"{stage}: {str(exc) or exc.__class__.__name__}") from exc
     finally:
         if client is not None:
             stage = "connection cleanup"
             report(stage)
-            try:
-                if getattr(client, "logged_on", False):
-                    client.logout()
-            except Exception:
-                pass
             try:
                 client.disconnect()
             except Exception:
@@ -487,13 +516,12 @@ def handle_steam_query_worker_request(argv: list[str] | None = None) -> int | No
             _emit_steam_query_worker_payload({"ok": False, "error": "Steam worker smoke mode accepts no arguments"})
             return 2
         try:
-            from steam.client import SteamClient
-            if SteamClient is None:
-                raise ImportError("steam.client.SteamClient is unavailable")
+            client = steam_transport.create_steam_websocket_client([], 1)
+            client.disconnect()
         except BaseException as exc:
             _emit_steam_query_worker_payload({"ok": False, "error": normalize_live_query_error(exc, exc.__class__.__name__)})
             return 1
-        _emit_steam_query_worker_payload({"ok": True, "smoke": "steam-import"})
+        _emit_steam_query_worker_payload({"ok": True, "smoke": "steam-websocket"})
         return 0
 
     try:

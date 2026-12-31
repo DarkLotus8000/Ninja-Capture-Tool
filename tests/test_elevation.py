@@ -843,6 +843,41 @@ class ElevationTests(NctTestBase):
             self.assertEqual(elevation.run_elevated_and_wait(["--example"], show_window=True), 0)
         self.assertEqual(observed["nShow"], 1)
 
+    def test_source_elevation_hides_only_its_dedicated_launcher_console(self) -> None:
+        for image, hidden in ((r"C:\Python\Launcher\py.exe", True), (r"C:\Windows\cmd.exe", False)):
+            with self.subTest(image=image):
+                def get_processes(processes, count):
+                    processes[0], processes[1] = os.getpid(), os.getpid() + 1
+                    return 2
+
+                def query_image(handle, flags, buffer, length):
+                    buffer.value = image
+                    return True
+
+                kernel32 = mock.MagicMock()
+                kernel32.GetConsoleProcessList.side_effect = get_processes
+                kernel32.GetConsoleWindow.return_value = 123
+                kernel32.OpenProcess.return_value = 456
+                kernel32.QueryFullProcessImageNameW.side_effect = query_image
+                user32 = mock.MagicMock()
+                user32.IsWindowVisible.return_value = True
+                with (
+                    mock.patch.object(sys, "frozen", False, create=True),
+                    mock.patch.object(elevation.ctypes, "WinDLL",
+                                      side_effect=lambda name, **_: kernel32 if name == "kernel32" else user32,
+                                      create=True),
+                ):
+                    restore = elevation._hide_source_launcher_console()
+                if hidden:
+                    self.assertIsNotNone(restore)
+                    user32.ShowWindow.assert_called_once_with(123, 0)
+                    restore()
+                    self.assertEqual(user32.ShowWindow.call_args_list[-1], mock.call(123, 5))
+                else:
+                    self.assertIsNone(restore)
+                    user32.ShowWindow.assert_not_called()
+                kernel32.CloseHandle.assert_called_once_with(456)
+
     def test_elevation_task_handoff_completes_only_with_matching_ack(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             request = Path(tmp) / ".elevation-request.json"

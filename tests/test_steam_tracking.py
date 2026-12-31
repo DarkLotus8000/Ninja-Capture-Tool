@@ -46,6 +46,29 @@ class SteamTrackingTests(NctTestBase):
             info = steam_tracking.read_steam_cached_public_manifest(path)
         self.assertEqual(info["status"], "invalid")
 
+    @contextlib.contextmanager
+    def mock_steam_connection(self, factory, servers=None):
+        class FakeTimeout(Exception):
+            def __init__(self, *args):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        gevent = ModuleType("gevent")
+        gevent.Timeout = FakeTimeout
+        with (
+            mock.patch.dict(sys.modules, {"gevent": gevent}),
+            mock.patch.object(steam_tracking.steam_transport, "discover_steam_websocket_servers",
+                              return_value=servers or [("cm1.steamserver.net", 443), ("cm2.steamserver.net", 443)]),
+            mock.patch.object(steam_tracking.steam_transport, "create_steam_websocket_client",
+                              side_effect=lambda *args: factory()) as create,
+        ):
+            yield create
+
     def test_direct_steam_live_query_does_not_require_desktop_client(self) -> None:
         token_modes: list[bool] = []
 
@@ -88,11 +111,7 @@ class SteamTrackingTests(NctTestBase):
             def disconnect(self):
                 self.disconnected = True
 
-        steam_package = ModuleType("steam")
-        steam_package.__path__ = []
-        steam_client = ModuleType("steam.client")
-        steam_client.SteamClient = FakeSteamClient
-        with mock.patch.dict(sys.modules, {"steam": steam_package, "steam.client": steam_client}):
+        with self.mock_steam_connection(FakeSteamClient):
             info = steam_tracking.query_steam_public_manifest(timeout=4)
         self.assertEqual(info["manifest_id"], 4895911296145320793)
         self.assertEqual(info["status"], "valid")
@@ -139,11 +158,7 @@ class SteamTrackingTests(NctTestBase):
             def disconnect(self):
                 pass
 
-        steam_package = ModuleType("steam")
-        steam_package.__path__ = []
-        steam_client = ModuleType("steam.client")
-        steam_client.SteamClient = FakeSteamClient
-        with mock.patch.dict(sys.modules, {"steam": steam_package, "steam.client": steam_client}):
+        with self.mock_steam_connection(FakeSteamClient):
             info = steam_tracking.query_steam_public_manifest(timeout=4)
         self.assertEqual(info["manifest_id"], 4895911296145320793)
         self.assertEqual(token_modes, [False, True])
@@ -158,13 +173,129 @@ class SteamTrackingTests(NctTestBase):
             def disconnect(self):
                 pass
 
-        steam_package = ModuleType("steam")
-        steam_package.__path__ = []
-        steam_client = ModuleType("steam.client")
-        steam_client.SteamClient = FakeSteamClient
-        with mock.patch.dict(sys.modules, {"steam": steam_package, "steam.client": steam_client}):
+        with self.mock_steam_connection(FakeSteamClient):
             with self.assertRaisesRegex(RuntimeError, "anonymous login: socket test failure"):
                 steam_tracking.query_steam_public_manifest(timeout=4)
+
+    def test_steam_query_retries_service_unavailable_on_another_websocket_server(self) -> None:
+        failure = mock.Mock(logged_on=False, connection=SimpleNamespace(error=None))
+        failure.anonymous_login.return_value = 20
+        success = mock.Mock(logged_on=True)
+        success.anonymous_login.return_value = 1
+        success.get_product_info.return_value = {
+            "apps": {steam_tracking.WARFRAME_STEAM_APP_ID: {"depots": {
+                str(steam_tracking.WARFRAME_STEAM_DEPOT_ID): {"manifests": {"public": {
+                    "gid": "4895911296145320793", "size": str(52 * 1024**3), "download": str(30 * 1024**3)
+                }}}
+            }}}
+        }
+        with self.mock_steam_connection(mock.Mock(side_effect=[failure, success])) as create:
+            info = steam_tracking.query_steam_public_manifest(timeout=4)
+        self.assertEqual(info["manifest_id"], 4895911296145320793)
+        self.assertEqual([call.args[0] for call in create.call_args_list],
+                         [[("cm1.steamserver.net", 443)], [("cm2.steamserver.net", 443)]])
+        failure.disconnect.assert_called_once_with()
+        failure.get_product_info.assert_not_called()
+        success.disconnect.assert_called_once_with()
+
+    def test_steam_query_preserves_named_login_error(self) -> None:
+        from enum import IntEnum
+
+        class Result(IntEnum):
+            ServiceUnavailable = 20
+
+        client = mock.Mock(logged_on=False, connection=SimpleNamespace(error=None))
+        client.anonymous_login.return_value = Result.ServiceUnavailable
+        with self.mock_steam_connection(lambda: client):
+            with self.assertRaisesRegex(RuntimeError, r"ServiceUnavailable, 20"):
+                steam_tracking.query_steam_public_manifest(timeout=4)
+        self.assertEqual(steam_tracking.summarize_steam_live_query_error(
+            "anonymous login: anonymous Steam login failed (ServiceUnavailable, 20)"),
+            "anonymous Steam login failed: ServiceUnavailable, 20")
+
+    def test_steam_directory_selects_only_public_websocket_endpoints(self) -> None:
+        directory = {"response": {"success": 1, "serverlist": [
+            {"type": "netfilter", "endpoint": "cmp1.steamserver.net:27017"},
+            {"type": "websockets", "realm": "steamchina", "endpoint": "china.steamserver.net:443"},
+            {"type": "websockets", "endpoint": "external.invalid:443"},
+            {"type": "websockets", "realm": "steamglobal", "endpoint": "cmp2.steamserver.net:443"},
+            {"type": "websockets", "endpoint": "cmp2.steamserver.net:443"},
+            {"type": "websockets", "endpoint": "cmp3.steamserver.net"},
+        ]}}
+        with mock.patch.object(steam_tracking.steam_transport.urllib.request, "urlopen",
+                               return_value=io.BytesIO(json.dumps(directory).encode())) as open_url:
+            servers = steam_tracking.steam_transport.discover_steam_websocket_servers(5)
+        self.assertEqual(servers, [("cmp2.steamserver.net", 443), ("cmp3.steamserver.net", 443)])
+        self.assertIn("GetCMListForConnect", open_url.call_args.args[0])
+        self.assertIn("cmtype=websockets", open_url.call_args.args[0])
+
+    def test_websocket_transport_uses_tls_binary_messages_and_handles_fragments(self) -> None:
+        try:
+            from gevent import socket, ssl
+            from gevent.queue import Queue
+            from steam.client import SteamClient
+            from wsproto import ConnectionType, WSConnection
+            from wsproto.events import AcceptConnection, BytesMessage, Ping, Pong, Request
+        except ImportError:
+            self.skipTest("Steam client and WebSocket dependencies are not installed")
+
+        server = WSConnection(ConnectionType.SERVER)
+        incoming = Queue()
+        received = []
+        pongs = Queue()
+
+        class FakeSocket:
+            def sendall(self, data):
+                server.receive_data(data)
+                for event in server.events():
+                    if isinstance(event, Request):
+                        received.append(event.target)
+                        incoming.put(server.send(AcceptConnection()))
+                    elif isinstance(event, BytesMessage):
+                        received.append(event.data)
+                    elif isinstance(event, Pong):
+                        pongs.put(event.payload)
+
+            def recv(self, size):
+                return incoming.get(timeout=2)
+
+            def settimeout(self, timeout):
+                pass
+
+            def close(self):
+                pass
+
+        sock = FakeSocket()
+        tls = mock.Mock()
+        tls.wrap_socket.return_value = sock
+        with (
+            mock.patch.object(socket, "create_connection", return_value=sock),
+            mock.patch.object(ssl, "create_default_context", return_value=tls),
+        ):
+            client = steam_tracking.steam_transport.create_steam_websocket_client([("cmp.steamserver.net", 443)], 2)
+            connection = client.connection
+            self.assertTrue(connection.connect(("cmp.steamserver.net", 443)), connection.error)
+            try:
+                tls.wrap_socket.assert_called_once_with(sock, server_hostname="cmp.steamserver.net")
+                connection.put_message(b"request")
+                self.assertEqual(received, ["/cmsocket/", b"request"])
+                incoming.put(server.send(BytesMessage(data=b"part", message_finished=False)))
+                incoming.put(server.send(Ping(payload=b"keepalive")))
+                incoming.put(server.send(BytesMessage(data=b" two", message_finished=True)))
+                self.assertEqual(connection.recv_queue.get(timeout=2), b"part two")
+                self.assertEqual(pongs.get(timeout=2), b"keepalive")
+            finally:
+                connection.disconnect()
+            with (
+                mock.patch.object(SteamClient, "connect", return_value=True),
+                mock.patch.object(connection, "put_message") as send,
+            ):
+                self.assertTrue(client.connect())
+                self.assertTrue(client.channel_secured)
+            from steam.protobufs.steammessages_clientserver_login_pb2 import CMsgClientHello
+            hello = send.call_args.args[0]
+            self.assertEqual(struct.unpack_from("<II", hello), (0x80000000 | 9805, 0))
+            self.assertEqual(CMsgClientHello.FromString(hello[8:]).protocol_version, 65580)
 
     def test_steam_worker_stage_parser_returns_latest_stage(self) -> None:
         output = (
@@ -238,22 +369,22 @@ class SteamTrackingTests(NctTestBase):
             payload = json.loads(line[len(steam_tracking.STEAM_QUERY_RESULT_PREFIX):])
             self.assertFalse(payload["ok"])
 
-    def test_hidden_steam_query_worker_smoke_mode_imports_dependency_without_network(self) -> None:
-        steam_package = ModuleType("steam")
-        steam_package.__path__ = []
-        steam_client = ModuleType("steam.client")
-        steam_client.SteamClient = object
+    def test_hidden_steam_query_worker_smoke_mode_initializes_websocket_without_network(self) -> None:
         output = io.StringIO()
         with (
-            mock.patch.dict(sys.modules, {"steam": steam_package, "steam.client": steam_client}),
+            mock.patch.object(steam_tracking.steam_transport, "create_steam_websocket_client") as create,
+            mock.patch.object(steam_tracking.steam_transport, "discover_steam_websocket_servers") as discover,
             contextlib.redirect_stdout(output),
         ):
             result = steam_tracking.handle_steam_query_worker_request([steam_tracking.STEAM_QUERY_WORKER_SMOKE_ARGUMENT])
         self.assertEqual(result, 0)
+        create.assert_called_once_with([], 1)
+        create.return_value.disconnect.assert_called_once_with()
+        discover.assert_not_called()
         line = output.getvalue().strip()
         self.assertTrue(line.startswith(steam_tracking.STEAM_QUERY_RESULT_PREFIX))
         payload = json.loads(line[len(steam_tracking.STEAM_QUERY_RESULT_PREFIX):])
-        self.assertEqual(payload, {"ok": True, "smoke": "steam-import"})
+        self.assertEqual(payload, {"ok": True, "smoke": "steam-websocket"})
 
     def test_hidden_steam_query_worker_returns_json_result(self) -> None:
         info = {
