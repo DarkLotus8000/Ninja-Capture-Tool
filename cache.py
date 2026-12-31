@@ -22,7 +22,7 @@ import time
 import urllib.parse
 from collections import Counter, defaultdict, deque
 from concurrent.futures import FIRST_COMPLETED, CancelledError, ThreadPoolExecutor, wait
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from importlib.metadata import PackageNotFoundError, version as package_version
 from itertools import groupby
@@ -1798,7 +1798,7 @@ class TypeResolver:
     ) -> tuple[int | None, str | None]:
         return self._resolve_from(logical_path, self.current_tables, "current EXE", namespace)
 
-def _iter_content_objects(content_root: Path):
+def _iter_content_objects(content_root: Path, *, directories: set[str] | None = None):
     count = 0
     progress = ActivityProgress("Scanning patch")
     pending = [(str(_io_path(content_root)), "")]
@@ -1809,7 +1809,8 @@ def _iter_content_objects(content_root: Path):
                 for entry in entries:
                     relative = prefix + entry.name
                     if entry.is_dir(follow_symlinks=False):
-                        pending.append((entry.path, relative + "/"))
+                        if directories is None or relative in directories:
+                            pending.append((entry.path, relative + "/"))
                         continue
                     if "!" not in entry.name:
                         continue
@@ -5251,7 +5252,6 @@ def _manifest_asset_download_preflight(
     openwf_type_hint: int | None = None,
     rejected: dict[Path, RejectedLocalObject] | None = None,
     reuse_content_root: Path | None = None,
-    reuse_exact: dict[ManifestAssetKey, ObservedObject | None] | None = None,
 ) -> tuple[
     bool,
     ManifestRepairResult | None,
@@ -5300,11 +5300,6 @@ def _manifest_asset_download_preflight(
         openwf_type_hint=openwf_type_hint,
     )
     if type_id is None:
-        previous = reuse_exact.get(asset.key) if reuse_exact is not None else None
-        if previous is not None and reuse_content_root is not None:
-            name = cache_name(asset.logical_path, previous.type_id, asset.hash_b64, asset.namespace)
-            if _reuse_exact_object(reuse_content_root, content_root, name, asset.hash_b64, oodle):
-                return False, ("copied", "verified exact previous patch object", name, None)
         return False, ("skipped", "type unresolved", None, None)
 
     name = cache_name(asset.logical_path, type_id, asset.hash_b64, asset.namespace)
@@ -5324,13 +5319,11 @@ def _manifest_asset_download_preflight(
             pass
     if reuse_content_root is not None:
         try:
-            previous = local_path(reuse_content_root, name)
-            with _preflight_local_object(previous, asset.hash_b64, oodle, None) as existing:
-                if existing is not None:
-                    atomic_write(destination, existing, progress_label="Copying", display_name=name)
-                    return False, ("copied", "verified previous patch object", name, None)
-        except (OSError, RepairError):
-            pass
+            if _reuse_exact_object(reuse_content_root, content_root, name, asset.hash_b64, oodle,
+                                   destination=destination):
+                return False, ("copied", "verified previous patch object", name, None)
+        except (OSError, RepairError) as exc:
+            return False, ("failed", _single_line_console_text(exc), name, None)
     return True, None
 
 def plan_manifest_downloads(
@@ -5353,19 +5346,8 @@ def plan_manifest_downloads(
 ) -> tuple[list[ManifestAsset], int]:
     planned: list[ManifestAsset] = []
     total_bytes = 0
-    reuse_exact: dict[ManifestAssetKey, ObservedObject | None] | None = None
-    if reuse_content_root is not None and cached_results is not None:
-        reuse_exact = {}
-        wanted = {asset.key for asset in assets}
-        for previous in _iter_content_objects(reuse_content_root):
-            key = (previous.namespace, previous.logical_path, previous.expected_hash)
-            if key not in wanted:
-                continue
-            if key not in reuse_exact:
-                reuse_exact[key] = previous
-            elif reuse_exact[key] is not None and reuse_exact[key].type_id != previous.type_id:
-                reuse_exact[key] = None
-        del wanted
+    unresolved = set()
+
     def preflight(asset):
         asset_key = asset.key
         rejected = {} if rejected_objects is not None else None
@@ -5380,12 +5362,10 @@ def plan_manifest_downloads(
             openwf_type_hint=openwf_hints.get(asset_key),
             rejected=rejected,
             reuse_content_root=reuse_content_root,
-            reuse_exact=reuse_exact,
         )
         return asset_key, result, rejected
 
-    # A separate stripped export can copy verified buffers during planning.
-    # Keep those writes and disk-full waits ordered; normal verification is read-only.
+    # Keep stripped export writes and disk-full waits ordered.
     active = min(workers, len(assets)) if source_content_root in (None, content_root) else 1
     results = _ordered_worker_map(preflight, assets, active)
     progress = ActivityProgress("Planning downloads", len(assets))
@@ -5393,6 +5373,8 @@ def plan_manifest_downloads(
         for index, (asset, (asset_key, (needs_download, cached_result), rejected)) in enumerate(zip(assets, results), 1):
             if cached_result is not None and cached_results is not None:
                 cached_results[asset_key] = cached_result
+                if reuse_content_root is not None and cached_result[0] == "skipped":
+                    unresolved.add(asset_key)
             if needs_download:
                 if rejected and rejected_objects is not None:
                     rejected_objects[asset_key] = rejected
@@ -5406,7 +5388,55 @@ def plan_manifest_downloads(
     finally:
         results.close()
         progress.finish()
+    if unresolved and reuse_content_root is not None and cached_results is not None:
+        _reuse_unresolved_objects(unresolved, reuse_content_root, content_root, oodle, cached_results, active)
     return planned, total_bytes
+
+def _reuse_unresolved_objects(
+    wanted: set[ManifestAssetKey],
+    root: Path,
+    content_root: Path,
+    oodle: Oodle,
+    cached_results: dict[ManifestAssetKey, ManifestRepairResult],
+    workers: int,
+) -> None:
+    # Only unknown types require directory enumeration. A hash alone cannot
+    # distinguish two conflicting type IDs for the same logical path.
+    directories = set()
+    for namespace, logical_path, _ in wanted:
+        directory = (namespace + logical_path).rpartition("/")[0]
+        while directory and directory not in directories:
+            directories.add(directory)
+            directory = directory.rpartition("/")[0]
+    matches = {}
+    for previous in _iter_content_objects(root, directories=directories):
+        key = previous.namespace, previous.logical_path, previous.expected_hash
+        if key not in wanted:
+            continue
+        if key not in matches:
+            matches[key] = previous.type_id
+        elif matches[key] != previous.type_id:
+            matches[key] = None
+
+    def copy_match(item):
+        key, type_id = item
+        namespace, logical_path, digest = key
+        name = cache_name(logical_path, type_id, digest, namespace)
+        try:
+            if _reuse_exact_object(root, content_root, name, digest, oodle):
+                return key, ("copied", "verified exact previous patch object", name, None)
+        except (OSError, RepairError) as exc:
+            return key, ("failed", _single_line_console_text(exc), name, None)
+        return key, None
+
+    candidates = (item for item in matches.items() if item[1] is not None)
+    results = _ordered_worker_map(copy_match, candidates, min(workers, len(matches)))
+    try:
+        for key, result in results:
+            if result is not None:
+                cached_results[key] = result
+    finally:
+        results.close()
 
 def _object_result_message(status: str, name: str, detail: str | None, http_status: int | None,
                            *, source: str | None = None, size: int | None = None) -> str:
@@ -6428,14 +6458,15 @@ def _bootstrap_executable(target: Path, base_root: Path, reuse_root: Path | None
     for root in (reuse_root, install_root):
         if root is not None:
             candidate = root / destination.name
-            try:
-                with _local_object_data(candidate) as data:
-                    if hashlib.md5(data, usedforsecurity=False).hexdigest() == digest:
-                        atomic_write(destination, data, progress_label="Copying", display_name=destination.name)
-                        _print(f"[Copied] {transfer_fields(destination.name, size=len(data), status='MD5 OK')}")
-                        return destination
-            except OSError:
-                continue
+            with ExitStack() as stack:
+                try:
+                    data = stack.enter_context(_local_object_data(candidate))
+                except OSError:
+                    continue
+                if hashlib.md5(data, usedforsecurity=False).hexdigest() == digest:
+                    atomic_write(destination, data, progress_label="Copying", display_name=destination.name)
+                    _print(f"[Copied] {transfer_fields(destination.name, size=len(data), status='MD5 OK')}")
+                    return destination
 
     filename = index.exe_name
     if index.exe_size > MAX_EXE_BYTES:
@@ -6458,18 +6489,20 @@ def _bootstrap_executable(target: Path, base_root: Path, reuse_root: Path | None
     _print(f"[Extracted] {transfer_fields(destination.name, size=len(raw), status='MD5 OK')}")
     return destination
 
-def _reuse_exact_object(root: Path | None, content_root: Path, name: str, expected_hash: str, oodle: Oodle) -> bool:
+def _reuse_exact_object(root: Path | None, content_root: Path, name: str, expected_hash: str,
+                        oodle: Oodle, *, destination: Path | None = None) -> bool:
     if root is None:
         return False
-    try:
-        candidate = local_path(root, name)
-        with _preflight_local_object(candidate, expected_hash, oodle, None) as data:
-            if data is None:
-                return False
-            atomic_write(local_path(content_root, name), data, progress_label="Copying", display_name=name)
-            return True
-    except (OSError, RepairError):
-        return False
+    with ExitStack() as stack:
+        try:
+            candidate = local_path(root, name)
+            data = stack.enter_context(_preflight_local_object(candidate, expected_hash, oodle, None))
+        except (OSError, RepairError):
+            return False
+        if data is None:
+            return False
+        atomic_write(destination or local_path(content_root, name), data, progress_label="Copying", display_name=name)
+        return True
 
 @dataclass(slots=True)
 class LauncherlessMetadata:

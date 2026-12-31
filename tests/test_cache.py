@@ -2700,6 +2700,32 @@ class FilesystemDiagnosticTests(unittest.TestCase):
                     repair.find_cache_windows_dir(target_root)
 
 class DownloadPlanningTests(unittest.TestCase):
+    def test_reuse_scans_only_unresolved_directories_and_rejects_ambiguous_types(self):
+        with tempfile.TemporaryDirectory() as temp, redirect_stdout(io.StringIO()):
+            root = Path(temp)
+            previous, content = root / "previous", root / "content"
+            assets = [repair.ManifestAsset("0", "packed", f"/Wanted/{i}.bin", bytes([i]) * 16, 100)
+                      for i in range(4)]
+            (previous / "0" / "Wanted").mkdir(parents=True)
+            (previous / "0" / "Unrelated").mkdir()
+            for i, asset in enumerate(assets):
+                path = previous / repair.cache_name(asset.logical_path, 0x44, asset.hash_b64, asset.namespace)
+                path.write_bytes(ShccOodleTests._direct_shcc(asset.manifest_hash) if i != 2 else b"corrupt")
+                if i == 3:
+                    other = previous / repair.cache_name(asset.logical_path, 0x45, asset.hash_b64, asset.namespace)
+                    other.write_bytes(path.read_bytes())
+            cached = {}
+            with patch.object(repair.os, "scandir", wraps=repair.os.scandir) as scan:
+                planned, total = repair.plan_manifest_downloads(
+                    assets, content_root=content, reuse_content_root=previous, oodle=object(),
+                    resolver=repair.TypeResolver(None, None, None), base_type_hints={}, base_group_type_hints={},
+                    openwf_hints={}, cached_results=cached, workers=2,
+                )
+            self.assertNotIn("Unrelated", [Path(call.args[0]).name for call in scan.call_args_list])
+            self.assertEqual((planned, total), ([], 0))
+            self.assertEqual([cached[a.key][0] for a in assets], ["copied", "copied", "skipped", "skipped"])
+            self.assertEqual(len(list((content / "0" / "Wanted").iterdir())), 2)
+
     def test_manifest_download_plan_uses_manifest_cdn_size(self) -> None:
         asset = repair.ManifestAsset(
             namespace="0_ja",

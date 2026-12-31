@@ -102,6 +102,19 @@ class PatchWorkflowTests(unittest.TestCase):
             self.assertEqual(source.read_bytes(), payload)
             cdn.assert_not_called()
 
+    def test_verified_executable_copy_failure_does_not_download(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            payload = b"MZ synthetic"
+            (root / "Warframe.x64.exe").write_bytes(payload)
+            digest = hashlib.md5(payload, usedforsecurity=False).hexdigest()
+            index = engine.LauncherIndex(f"Warframe.x64.exe.{digest}.lzma", digest, 1, 1)
+            with patch.object(engine, "atomic_write", side_effect=PermissionError("read-only destination")), \
+                    patch.object(engine, "_curl_download_bytes") as cdn:
+                with self.assertRaisesRegex(PermissionError, "read-only destination"):
+                    engine._bootstrap_executable(root / "patch", root, None, index)
+                cdn.assert_not_called()
+
     def test_reuse_verified_exact_object_and_ignore_corrupt_previous_object(self):
         import struct
 
@@ -121,13 +134,18 @@ class PatchWorkflowTests(unittest.TestCase):
                 base_type_hints={("0", "/Example.bin"): 0x44}, base_group_type_hints={},
                 openwf_hints={}, reuse_content_root=previous)
             cached = {}
-            with contextlib.redirect_stdout(io.StringIO()):
+            with patch.object(engine, "_iter_content_objects") as scan, contextlib.redirect_stdout(io.StringIO()):
                 planned, total = engine.plan_manifest_downloads([asset], cached_results=cached, **options)
+                scan.assert_not_called()
             self.assertEqual((planned, total), ([], 0))
             self.assertEqual(cached[asset.key][0], "copied")
             self.assertEqual((content / name).read_bytes(), valid)
             self.assertEqual(old.read_bytes(), valid)
             (content / name).unlink()
+            with patch.object(engine, "atomic_write", side_effect=PermissionError("write denied")):
+                planned, total = engine.plan_manifest_downloads([asset], cached_results=cached, **options)
+            self.assertEqual((planned, total), ([], 0))
+            self.assertEqual(cached[asset.key][:2], ("failed", "write denied"))
             old.write_bytes(b"corrupt")
             with contextlib.redirect_stdout(io.StringIO()):
                 planned, total = engine.plan_manifest_downloads([asset], cached_results={}, **options)
