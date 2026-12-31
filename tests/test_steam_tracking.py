@@ -802,7 +802,7 @@ class SteamTrackingTests(NctTestBase):
 
             @staticmethod
             def read(size):
-                return b"43.5.4\n"
+                return b'<a href="/en/patch-notes/pc/43-5-4">Hotfix 43.5.4</a>'
 
         opener = mock.MagicMock()
         opener.open.return_value = Response()
@@ -811,9 +811,29 @@ class SteamTrackingTests(NctTestBase):
         self.assertEqual(opener.open.call_args.kwargs["timeout"], 30.0)
         request = opener.open.call_args.args[0]
         headers = {key.casefold(): value for key, value in request.header_items()}
-        self.assertEqual(headers["accept"], "text/plain")
+        self.assertEqual(headers["accept"], "text/html")
         self.assertEqual(headers["cache-control"], "no-cache")
         self.assertEqual(headers["pragma"], "no-cache")
+
+    def test_official_patch_notes_combined_hotfix_and_platform_filter(self):
+        html = """
+            <a href="/en/patch-notes/psn/99-0-0">Hotfix 99.0.0</a>
+            <a href="https://other.invalid/en/patch-notes/pc/99-0-0">Hotfix 99.0.0</a>
+            <a href="/en/patch-notes/pc/45-0-2">Hotfix 45.0.2 + 2.1</a>
+            <a href="/en/patch-notes/pc/45-0-5">Hotfix <span>45.0.5</span> + 5.1</a>
+            <a href="/en/patch-notes/pc/45-0-0">Read Patch Notes</a>
+        """
+        self.assertEqual(steam_tracking.parse_warframe_patch_notes(html), "45.0.5.1")
+
+    def test_official_patch_notes_four_parts_numeric_sort_and_rollover(self):
+        parse = steam_tracking.parse_warframe_patch_notes
+        self.assertEqual(parse('<a href="/en/patch-notes/pc/44-1-4">Hotfix 44.1.4.1</a>'), "44.1.4.1")
+        self.assertEqual(parse('<a href="/patch-notes/pc/45-0-9">45.0.9</a>'
+                               '<a href="/patch-notes/pc/45-0-10">45.0.10 + 10.1 + 10.2</a>'), "45.0.10.2")
+        self.assertEqual(parse('<a href="/patch-notes/pc/46-0-0">Update 46</a>'
+                               '<a href="/patch-notes/pc/45-0-10">45.0.10 + 10.2</a>'), "46.0.0")
+        with self.assertRaisesRegex(RuntimeError, "no PC patch versions"):
+            parse('<a href="/en/patch-notes/xbox/45-0-5">45.0.5</a>')
 
     def test_warframe_version_check_warns_on_backwards_value_without_persisting_it(self) -> None:
         options = dict(nct_config.DEFAULT_CONFIG, output_root=Path("output"), output_path=None)

@@ -39,7 +39,7 @@ For an **Update Patch**, start from the original, unupdated Steam manifest base 
 - `-w, --stop-on-exit-delay SECONDS` - Automatic stop delay, from 1 to 3600 seconds
 - `-P, --port PORT` - Local proxy port for System Proxy mode
 - `-o, --output DIRECTORY` - Exact capture output directory for this run
-- `-V, --version-session-name` - Name automatic session directories after the current Warframe version
+- `-V, --version-session-name` - Name automatic session directories after the current Warframe version from the official PC patch notes
 - `-d, --debug [global]` - Enable debug logging; `global` logs all connections in Local Capture
 - `-D, --no-debug` - Disable debug logging
 - `-i, --live-check-interval SECONDS` - Seconds between live Warframe/Steam checks
@@ -51,6 +51,16 @@ For an **Update Patch**, start from the original, unupdated Steam manifest base 
 - `-U, --check-update` - Check GitHub Releases for a newer version without installing it
 - `-v, --version` - Show the Ninja Capture Tool version
 - `-h, --help` - Show the help message
+
+## Update patch completion
+
+Capture normally and automatically complete missing assets after the selected processes exit (automatic stopping is enabled with --steam-base in Local Capture; press Ctrl+C to finish manually):
+
+```bat
+NinjaCaptureTool.exe --steam-base "D:\Warframe\Base" --process Launcher.exe --stop-on-exit
+```
+
+Use a separate untouched Steam base, not the installation being updated by the launcher.
 
 ## Launcherless update patches and repair
 
@@ -70,7 +80,7 @@ Launcherless is experimental. It uses the current target index, H.Cache, B.Cache
 
 - `-L, --launcherless` - Create a new update patch without the launcher
 - `-R, --repair PATCH` - Complete an existing capture in place
-- `-b, --steam-base DIRECTORY` - Original Steam base or Cache.Windows; required
+- `-b, --steam-base DIRECTORY` - Original Steam base or Cache.Windows; enables automatic patch completion
 - `-e, --reuse-patch DIRECTORY` - Reuse integrity-verified exact CDN objects from an older patch
 - `-j, --workers N` - Worker limit (1–1024; all logical CPU cores by default); aliases: `--download-workers`, `--download-threads`
 - `-q, --only-stripped` - Export changed/new stripped assets into a separate new output directory
@@ -83,7 +93,7 @@ Launcherless is experimental. It uses the current target index, H.Cache, B.Cache
 - `-O, --serial-oodle` - Serialize Oodle decompression if concurrent decoding causes issues
 - `-l, --openwf-log FILE` - Use current-session OpenWF missing-object requests as fallback evidence
 
-These options apply to one-shot launcherless/repair modes, not proxy capture. The cache and download engine is based on [Warframe Patch Repair](https://github.com/DarkLotus8000/Warframe-Patch-Repair). TypeCache is enabled by default beside the tool.
+Completion options also apply after normal capture when --steam-base is provided. --index and --manifest-type are launcherless only. The cache and download engine is based on [Warframe Patch Repair](https://github.com/DarkLotus8000/Warframe-Patch-Repair). TypeCache is enabled by default beside the tool.
 
 ## Build a release
 

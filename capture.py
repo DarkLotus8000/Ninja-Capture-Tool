@@ -26,6 +26,8 @@ from common import (
     atomic_write_json,
     current_timestamp,
     format_bytes,
+    display_path_text,
+    resolve_io_path,
     prepare_capture_temp_root,
     read_json_object,
     relative_path_parts,
@@ -35,7 +37,7 @@ from common import (
     is_windows_reserved_device_name,
 )
 
-from patch_engine import crc32c
+from cache import crc32c
 
 DNS_CACHE_MAX_IPS = 4096
 DNS_CACHE_MAX_NAMES_PER_IP = 8
@@ -544,11 +546,11 @@ class CaptureStore:
         manual_fetch_upstream: str | None = None,
         manual_fetch_upstream_auth: str | None = None,
     ):
-        self.session_root = session_root.resolve()
-        self.content_root = (self.session_root / "OpenWF" / "Content").resolve()
-        self.temp_root = prepare_capture_temp_root(self.session_root.parent).resolve()
-        self.conflict_root = (self.session_root / "Conflicts" / "OpenWF" / "Content").resolve()
-        self.manifest_path = manifest_path.resolve()
+        self.session_root = resolve_io_path(session_root)
+        self.content_root = resolve_io_path(self.session_root / "OpenWF" / "Content")
+        self.temp_root = resolve_io_path(prepare_capture_temp_root(self.session_root.parent))
+        self.conflict_root = resolve_io_path(self.session_root / "Conflicts" / "OpenWF" / "Content")
+        self.manifest_path = resolve_io_path(manifest_path)
         self.debug = debug
         self.drain_requested = drain_requested or threading.Event()
         self.worker_protocol_enabled = worker_protocol_enabled
@@ -671,6 +673,7 @@ class CaptureStore:
             )
 
     def log(self, message: str, *, file_suffix: str | None = None) -> None:
+        message = display_path_text(message)
         if file_suffix is not None and self.worker_protocol_enabled:
             log_message = f"{message} | {file_suffix}"
             print(
@@ -1473,8 +1476,8 @@ class CaptureStore:
         temporary_candidate = self.temp_root / relative
         validate_windows_full_path(output_candidate, "Capture output path")
         validate_windows_full_path(temporary_candidate, "Capture temporary path")
-        output = output_candidate.resolve()
-        temporary_base = temporary_candidate.resolve()
+        output = resolve_io_path(output_candidate)
+        temporary_base = resolve_io_path(temporary_candidate)
         if not output.is_relative_to(self.content_root) or not temporary_base.is_relative_to(self.temp_root):
             raise RuntimeError(f"Unsafe capture path generated: {display_path}")
 
@@ -2108,7 +2111,7 @@ class CaptureStore:
             if not isinstance(stored_as, str):
                 continue
             try:
-                candidate = self.session_root.joinpath(*relative_path_parts(stored_as)).resolve()
+                candidate = resolve_io_path(self.session_root.joinpath(*relative_path_parts(stored_as)))
             except (OSError, ValueError):
                 continue
             if not candidate.is_relative_to(self.conflict_root) or candidate.is_symlink() or not candidate.is_file():
@@ -2134,7 +2137,7 @@ class CaptureStore:
 
         conflict_candidate = self.conflict_root / writer.relative
         validate_windows_full_path(conflict_candidate, "Capture conflict path")
-        conflict = conflict_candidate.resolve()
+        conflict = resolve_io_path(conflict_candidate)
         if not conflict.is_relative_to(self.conflict_root):
             raise RuntimeError("Unsafe conflict path generated.")
         conflict.parent.mkdir(parents=True, exist_ok=True)

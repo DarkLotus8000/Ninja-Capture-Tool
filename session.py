@@ -41,6 +41,7 @@ class SessionLogger:
         self._file = None
         self._closed = False
         self._progress_width = 0
+        path = common.io_path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         self._file = path.open("a", encoding="utf-8", buffering=1)
 
@@ -128,13 +129,14 @@ class SessionLogger:
         if self._closed:
             return
         if self._file is None:
-            self._file = self.path.open("a", encoding="utf-8", buffering=1)
+            self._file = common.io_path(self.path).open("a", encoding="utf-8", buffering=1)
         timestamp = common.current_timestamp()
         lines = message.split("\n")
         self._file.write("".join(f"{timestamp} {line}\n" for line in lines))
         self._file.flush()
 
     def write(self, message: str, console: bool = True, file: bool = True) -> None:
+        message = common.display_path_text(message)
         if file:
             warning: str | None = None
             recovered = False
@@ -685,6 +687,7 @@ class CaptureSession(LiveTrackingMixin):
             self.worker_console_condition.notify_all()
 
     def log(self, message: str, *, console: bool = True) -> None:
+        message = common.display_path_text(message)
         show_console = console and not self.suppress_console_output
         if self.logger is None:
             if show_console:
@@ -693,6 +696,7 @@ class CaptureSession(LiveTrackingMixin):
             self.logger.write(message, console=show_console)
 
     def console(self, message: str) -> None:
+        message = common.display_path_text(message)
         if self.logger is None:
             if not self.suppress_console_output:
                 print(message, flush=True)
@@ -1912,6 +1916,9 @@ class CaptureSession(LiveTrackingMixin):
             if target == current_temp or target.is_relative_to(current_temp):
                 raise RuntimeError("New session directory cannot be inside the current capture temporary directory.")
             metadata_root = target.parent
+            if self.cli_args is not None and getattr(self.cli_args, "steam_base", None) is not None:
+                from patch_workflow import validate_capture_completion
+                validate_capture_completion(self.cli_args, metadata_root)
             free_space = common.prepare_output_directory(metadata_root)
             if metadata_root != current_parent:
                 common.clear_stale_capture_temp(metadata_root)

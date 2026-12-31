@@ -1027,7 +1027,7 @@ class CaptureTests(NctTestBase):
                 manifest_path,
             )
             store = capture.CaptureStore(session, manifest_path)
-            self.assertEqual(store.temp_root, (root / ".temp").resolve())
+            self.assertEqual(store.temp_root, common.resolve_io_path(root / ".temp"))
             self.assertTrue((root / ".temp" / ".nct-owned").is_file())
             self.assertFalse((session / ".temp").exists())
             common.remove_capture_temp_root(store.temp_root)
@@ -3481,3 +3481,10 @@ class CaptureTests(NctTestBase):
                 self.assertEqual(nct_runtime.remove_mitmproxy_ca(), (0, True))
             self.assertTrue(all(call.args[0] == private_ca for call in remove_from_store.call_args_list))
             self.assertFalse(confdir.exists())
+
+class ExtendedPathTests(unittest.TestCase):
+    def test_windows_path_prefixes_are_internal(self):
+        for normal in (r"C:\Patches\asset", r"\\server\share\asset"):
+            extended = common.extended_windows_path(normal)
+            self.assertTrue(extended.startswith("\\\\?\\"))
+            self.assertEqual(common.display_path_text(f"Output: {extended}"), f"Output: {normal}")

@@ -349,14 +349,16 @@ def validate_patch_arguments(parser: argparse.ArgumentParser, args: argparse.Nam
         args.no_type_cache, args.index, args.manifest_type, args.base_fingerprint,
         args.serial_oodle, args.openwf_log, args.section_mode != "all",
     )
-    if not patch_mode:
-        if any(value is not None and value is not False for value in patch_options):
-            parser.error("Patch options require --launcherless or --repair")
-        return False
     if args.steam_base is None:
-        parser.error("--steam-base is required for launcherless creation or repair")
-    if args.repair is not None and (args.index is not None or args.manifest_type is not None):
+        if patch_mode or any(value is not None and value is not False for value in patch_options):
+            parser.error("--steam-base is required for patch completion")
+        return False
+    if not args.launcherless and (args.index is not None or args.manifest_type is not None):
         parser.error("--index and --manifest-type require --launcherless")
+    if not patch_mode:
+        if args.remove_elevation_task or args.remove_https_certificate or args.check_update:
+            parser.error("--steam-base cannot be combined with maintenance options")
+        return False
     if args.repair is not None and args.output is not None and args.section_mode != "only-stripped":
         parser.error("--repair modifies the patch in place; --output requires --only-stripped")
     if any((args.capture_mode is not None, args.process is not None, args.stop_on_exit is not None,
@@ -519,7 +521,7 @@ def build_argument_parser() -> argparse.ArgumentParser:
     patch_modes.add_argument("-R", "--repair", type=Path, action=SingleUseStoreAction, metavar="PATCH",
                              help="Complete an existing captured update patch")
     parser.add_argument("-b", "--steam-base", "--base", type=Path, action=SingleUseStoreAction, metavar="DIRECTORY",
-                        help="Original, unupdated Steam base (read-only)")
+                        help="Original Steam base (read-only); enables completion after capture")
     parser.add_argument("-e", "--reuse-patch", type=Path, action=SingleUseStoreAction, metavar="DIRECTORY",
                         help="Reuse verified objects from a previous patch (read-only)")
     parser.add_argument("-j", "--workers", "--download-workers", "--download-threads", type=validate_worker_count,
@@ -555,7 +557,7 @@ def runtime_locked_config_keys(args: argparse.Namespace) -> set[str]:
         locked.add("capture_mode")
     if args.process is not None:
         locked.add("processes")
-    if args.stop_on_exit is not None:
+    if args.stop_on_exit is not None or getattr(args, "steam_base", None) is not None:
         locked.add("stop_on_exit")
     if args.stop_on_exit_delay is not None:
         locked.add("stop_on_exit_delay")
@@ -567,7 +569,7 @@ def runtime_locked_config_keys(args: argparse.Namespace) -> set[str]:
         locked.add("debug")
     if getattr(args, "live_check_interval_seconds", None) is not None:
         locked.add("live_check_interval_seconds")
-    if args.output is not None:
+    if args.output is not None or getattr(args, "steam_base", None) is not None:
         locked.update({"output_root", "name_session_after_warframe_version"})
     if getattr(args, "version_session_name", False):
         locked.add("name_session_after_warframe_version")
@@ -600,7 +602,9 @@ def resolve_runtime_options(args: argparse.Namespace, config: dict[str, object])
         raise RuntimeError(
             'No capture processes configured.\nAdd at least one executable to "processes" in config.json or use --process.'
         ) from None
-    stop_on_exit = args.stop_on_exit if args.stop_on_exit is not None else bool(config["stop_on_exit"])
+    stop_on_exit = args.stop_on_exit if args.stop_on_exit is not None else (
+        bool(config["stop_on_exit"]) or getattr(args, "steam_base", None) is not None
+    )
     stop_on_exit_delay = (
         args.stop_on_exit_delay
         if args.stop_on_exit_delay is not None

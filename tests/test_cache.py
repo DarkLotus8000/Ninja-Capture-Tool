@@ -1,5 +1,5 @@
 # From the project root: py -B -m unittest discover -s tests -v
-# Or from tests/: py -B test_patch_engine.py -v
+# Or from tests/: py -B test_cache.py -v
 from __future__ import annotations
 
 import base64
@@ -17,7 +17,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-import patch_engine as repair
+import cache as repair
 
 # Python 3.14 re-checks console color capability for unittest's final summary.
 # Enable Windows VT processing up front so capturing repair progress does not
@@ -1701,6 +1701,29 @@ class HCacheCompletionTests(unittest.TestCase):
         self.assertIn("target B.Cache manifest coverage is unverified", text)
         self.assertNotIn("Repair completed successfully.", text)
 
+    def test_run_reuses_verified_launcherless_metadata(self):
+        with tempfile.TemporaryDirectory() as temp:
+            target = Path(temp)
+            content = target / "OpenWF" / "Content"
+            content.mkdir(parents=True)
+            tables = object()
+            metadata = repair.LauncherlessMetadata(
+                target, repair.Oodle(), repair.ManifestCoverageResult([], "verified-complete"),
+                [], tables, (content / "Packages.bin", 0xE, repair.PackagesParentIndex(1, 0, {}, "fixture")),
+            )
+            with (
+                patch.object(repair, "complete_target_manifests_from_h_cache") as complete,
+                patch.object(repair, "collect_manifest_assets") as parse,
+                patch.object(repair, "_load_packages_parent_index") as packages,
+                patch.object(repair, "build_type_resolver", return_value=object()) as resolver,
+                redirect_stdout(io.StringIO()),
+            ):
+                repair.run(target, patch_types_only=True, bootstrap=metadata)
+            complete.assert_not_called()
+            parse.assert_not_called()
+            packages.assert_not_called()
+            self.assertIs(resolver.call_args.kwargs["current_tables"], tables)
+
     def test_stripped_run_recovers_manifests_only_in_staging(self) -> None:
         windows = bytes(range(16))
         german = bytes(range(16, 32))
@@ -2645,7 +2668,7 @@ class FilesystemDiagnosticTests(unittest.TestCase):
             (directory / "Directory.bin!E_AAAA").mkdir()
             (directory / "unrelated.bin").write_bytes(b"ignored")
             objects = repair.scan_existing_content_objects(root)
-            self.assertEqual(objects, [repair.ObservedObject("0", "/Lotus/Asset.bin", 0xE, "AAAA", path)])
+            self.assertEqual(objects, [repair.ObservedObject("0", "/Lotus/Asset.bin", 0xE, "AAAA", repair._io_path(path))])
             with patch.object(repair.os, "scandir", side_effect=OSError("access denied")):
                 with self.assertRaisesRegex(repair.RepairError, "Could not scan existing OpenWF"):
                     repair.scan_existing_content_objects(root)
@@ -2898,7 +2921,7 @@ class DownloadPlanningTests(unittest.TestCase):
 
         self.assertEqual(len(results), 2)
         self.assertEqual(len(worker_names), 2)
-        self.assertTrue(all(name.startswith("WFPR-CDN") for name in worker_names))
+        self.assertTrue(all(name.startswith("NCT-CDN") for name in worker_names))
 
     def test_parallel_download_queue_is_bounded(self) -> None:
         assets = [

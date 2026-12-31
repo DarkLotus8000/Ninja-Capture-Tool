@@ -63,7 +63,7 @@ SUPPORTED_MANIFEST_VERSION = 14
 MANIFEST_INFO_SIZE_MASK = 0x1FFFFFFF
 DOWNLOAD_SPEED_WINDOW_SECONDS = 8.0
 DOWNLOAD_ETA_MIN_SAMPLE_SECONDS = 1.0
-from common import TOOL_DIR
+from common import TOOL_DIR, display_path_text
 
 DEFAULT_TYPE_CACHE = TOOL_DIR / "TypeCache"
 MAX_DOWNLOAD_WORKERS = 1024
@@ -135,7 +135,7 @@ def _color(text: str, ansi: str, stream) -> str:
 
 def _single_line_console_text(value: object) -> str:
     """Keep externally supplied error/status text on one console row."""
-    return re.sub(r"[\x00-\x1F\x7F]+", " ", str(value)).strip()
+    return re.sub(r"[\x00-\x1F\x7F]+", " ", display_path_text(value)).strip()
 
 def print_error(message: str, *, file=None) -> None:
     stream = file or sys.stderr
@@ -883,7 +883,7 @@ def _ordered_worker_map(function, items, workers: int):
 
     items = iter(items)
     pending = deque()
-    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="WFPR-Work") as executor:
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="NCT-Work") as executor:
         def submit(item):
             try:
                 return executor.submit(work, item)
@@ -1882,10 +1882,10 @@ class TypeResolver:
     ) -> tuple[int | None, str | None]:
         return self._resolve_from(logical_path, self.current_tables, "current EXE", namespace)
 
-def scan_existing_content_objects(content_root: Path) -> list[ObservedObject]:
-    observations: list[ObservedObject] = []
+def _iter_content_objects(content_root: Path):
+    count = 0
     progress = ActivityProgress("Scanning patch")
-    pending = [(str(content_root), "")]
+    pending = [(str(_io_path(content_root)), "")]
     try:
         while pending:
             directory, prefix = pending.pop()
@@ -1898,24 +1898,25 @@ def scan_existing_content_objects(content_root: Path) -> list[ObservedObject]:
                     if "!" not in entry.name:
                         continue
                     match = CONTENT_OBJECT_RE.fullmatch(relative)
-                    if match is None or not entry.is_file():
+                    if match is None or not entry.is_file(follow_symlinks=False):
                         continue
-                    observations.append(
-                        ObservedObject(
-                            namespace=match.group("namespace"),
-                            logical_path=match.group("logical"),
-                            type_id=int(match.group("type"), 16),
-                            expected_hash=match.group("hash"),
-                            path=Path(entry.path),
-                        )
+                    count += 1
+                    if count == 1 or count % 128 == 0:
+                        progress.update(count, detail=relative)
+                    yield ObservedObject(
+                        namespace=match.group("namespace"),
+                        logical_path=match.group("logical"),
+                        type_id=int(match.group("type"), 16),
+                        expected_hash=match.group("hash"),
+                        path=Path(entry.path),
                     )
-                    if len(observations) == 1 or len(observations) % 128 == 0:
-                        progress.update(len(observations), detail=relative)
     except OSError as exc:
         raise RepairError(f"Could not scan existing OpenWF Content objects: {exc}") from exc
     finally:
         progress.finish()
-    return observations
+
+def scan_existing_content_objects(content_root: Path) -> list[ObservedObject]:
+    return list(_iter_content_objects(content_root))
 
 def _candidate_learning_patterns(
     current_tables: ExeTypeTables | None,
@@ -2001,11 +2002,13 @@ def build_type_resolver(
     patch_types_only: bool = False,
     type_cache: Path | None = None,
     workers: int = 1,
+    current_tables: ExeTypeTables | None = None,
 ) -> TypeResolver:
-    current_tables: ExeTypeTables | None = None
 
     exe_path = find_warframe_exe(target_root)
-    if exe_path is not None:
+    if current_tables is not None:
+        print("[Types] Reusing verified launcherless EXE mappings.")
+    elif exe_path is not None:
         try:
             print(f"[Types] Loading current-build cache type mappings for: {_display_path(exe_path)}")
             if type_cache is None:
@@ -2084,12 +2087,12 @@ def local_path(root: Path, name: str) -> Path:
     ):
         raise RepairError(f"Unsafe CDN path generated: {name}")
     path = root.joinpath(*parts)
-    if not path.resolve().is_relative_to(root.resolve()):
+    if not _io_path(path).resolve().is_relative_to(_io_path(root).resolve()):
         raise RepairError(f"CDN path escapes the content root: {name}")
     return _validate_windows_output_path(path, label="Output asset path")
 
 def bundled_oodle_path() -> Path:
-    return _io_path(_io_path(Path(__file__)).resolve()).parent / OODLE_DLL_NAME
+    return _io_path(_io_path(Path(__file__)).resolve()).parent / "tools" / OODLE_DLL_NAME
 
 class Oodle:
     def __init__(self, *, parallel: bool = False):
@@ -3013,7 +3016,7 @@ def resolve_content_root(target_root: Path) -> Path:
     raise RepairError(
         "Could not find any B.Cache manifest objects or captured H.Cache metadata in a "
         "supported patch layout. "
-        f"Expected them below something like: {expected}"
+        f"Expected them below something like: {_display_path(expected)}"
     )
 
 def _require_pycurl():
@@ -5378,7 +5381,7 @@ def plan_manifest_downloads(
     if reuse_content_root is not None and cached_results is not None:
         reuse_exact = {}
         wanted = {asset.key for asset in assets}
-        for previous in scan_existing_content_objects(reuse_content_root):
+        for previous in _iter_content_objects(reuse_content_root):
             key = (previous.namespace, previous.logical_path, previous.expected_hash)
             if key not in wanted:
                 continue
@@ -5543,7 +5546,7 @@ def repair_planned_manifest_downloads(
     ] = {}
     with ThreadPoolExecutor(
         max_workers=workers,
-        thread_name_prefix="WFPR-CDN",
+        thread_name_prefix="NCT-CDN",
     ) as executor:
         futures = {}
         remaining = iter(enumerate(ordered_assets))
@@ -5771,6 +5774,7 @@ def run(
     type_cache: Path | None = DEFAULT_TYPE_CACHE,
     parallel_oodle: bool | None = None,
     reuse_content_root: Path | None = None,
+    bootstrap: LauncherlessMetadata | None = None,
 ) -> int:
     if expected_base_fingerprint is not None:
         if patch_types_only or base_root is None:
@@ -5789,6 +5793,8 @@ def run(
         raise RepairError("Custom stripped output requires only-stripped mode.")
     _validate_download_workers(download_workers)
     target_root = _io_path(target_root)
+    if reuse_content_root is not None:
+        reuse_content_root = _io_path(reuse_content_root)
     if not target_root.exists():
         raise RepairError(f"Target path does not exist: {target_root}")
     if not target_root.is_dir():
@@ -5839,38 +5845,50 @@ def run(
             _warn_low_disk_space(target_root, int(usage.free))
         except OSError:
             pass
-    content_root = resolve_content_root(target_root)
-    manifests = manifest_files(content_root)
-    oodle = Oodle(parallel=True) if download_workers > 1 and parallel_oodle is not False else Oodle()
+    if bootstrap is not None:
+        if _io_path(bootstrap.target_root.resolve()) != target_root:
+            raise RepairError("Launcherless metadata belongs to a different target.")
+        content_root = target_root / "OpenWF" / "Content"
+        oodle = bootstrap.oodle
+    else:
+        content_root = resolve_content_root(target_root)
+        oodle = Oodle(parallel=True) if download_workers > 1 and parallel_oodle is not False else Oodle()
 
     print(f"Warframe/update-patch root: {_display_path(target_root)}")
     print(f"OpenWF Content: {_display_path(content_root)}")
     print(f"[Info] Workers: {download_workers}")
 
-    manifest_staging: tempfile.TemporaryDirectory[str] | None = None
-    manifest_evidence_root = content_root
-    if section_mode == "only-stripped":
-        manifest_staging, manifest_evidence_root = _stage_manifest_evidence(content_root, staging_parent=target_root.parent)
-        print("[Sections] Manifest completion is staged temporarily; source patch metadata is not modified.")
+    if bootstrap is not None:
+        manifest_coverage = bootstrap.coverage
+        manifest_assets_raw = bootstrap.assets
+        manifest_failures = 0
+        print(f"Manifests: {len(manifest_coverage.manifests)} (verified during bootstrap)")
+    else:
+        manifest_staging: tempfile.TemporaryDirectory[str] | None = None
+        manifests = manifest_files(content_root)
+        manifest_evidence_root = content_root
+        if section_mode == "only-stripped":
+            manifest_staging, manifest_evidence_root = _stage_manifest_evidence(content_root, staging_parent=target_root.parent)
+            print("[Sections] Manifest completion is staged temporarily; source patch metadata is not modified.")
 
-    try:
-        if manifest_staging is not None:
-            manifests = manifest_files(manifest_evidence_root)
-        manifest_coverage = complete_target_manifests_from_h_cache(
-            manifest_evidence_root,
-            manifests,
-            oodle,
-            workers=download_workers,
-        )
-        manifests = manifest_coverage.manifests
-        print(f"Manifests: {len(manifests)}")
-        print()
-        manifest_assets_raw, manifest_failures = collect_manifest_assets(
-            manifests, oodle, recover_invalid=manifest_coverage.verified, workers=download_workers
-        )
-    finally:
-        if manifest_staging is not None:
-            manifest_staging.cleanup()
+        try:
+            if manifest_staging is not None:
+                manifests = manifest_files(manifest_evidence_root)
+            manifest_coverage = complete_target_manifests_from_h_cache(
+                manifest_evidence_root,
+                manifests,
+                oodle,
+                workers=download_workers,
+            )
+            manifests = manifest_coverage.manifests
+            print(f"Manifests: {len(manifests)}")
+            print()
+            manifest_assets_raw, manifest_failures = collect_manifest_assets(
+                manifests, oodle, recover_invalid=manifest_coverage.verified, workers=download_workers
+            )
+        finally:
+            if manifest_staging is not None:
+                manifest_staging.cleanup()
     all_manifest_assets, all_duplicate_entries = _dedupe_manifest_assets(manifest_assets_raw)
     if section_mode == "all":
         manifest_assets = all_manifest_assets
@@ -5879,6 +5897,8 @@ def run(
         manifest_assets, _ = _dedupe_manifest_assets(selected_manifest_raw)
         del selected_manifest_raw
     del manifest_assets_raw
+    if bootstrap is not None:
+        bootstrap.assets.clear()
 
     print()
     print(
@@ -5915,9 +5935,12 @@ def run(
 
     packages_index: PackagesParentIndex | None = None
     try:
-        packages_path, packages_type, packages_index = _load_packages_parent_index(
-            content_root, oodle, expected_hash=target_packages_hash
-        )
+        if bootstrap is not None:
+            packages_path, packages_type, packages_index = bootstrap.packages
+        else:
+            packages_path, packages_type, packages_index = _load_packages_parent_index(
+                content_root, oodle, expected_hash=target_packages_hash
+            )
         print(
             f"[Packages] Parent index: {packages_path.name} | "
             f"type 0x{packages_type:X} | {packages_index.layout} | "
@@ -6053,6 +6076,7 @@ def run(
         patch_types_only=patch_types_only,
         type_cache=type_cache,
         workers=download_workers,
+        **({"current_tables": bootstrap.tables} if bootstrap is not None else {}),
     )
     del observations
 
@@ -6490,6 +6514,16 @@ def _reuse_exact_object(root: Path | None, content_root: Path, name: str, expect
         return False
 
 
+@dataclass(slots=True)
+class LauncherlessMetadata:
+    target_root: Path
+    oodle: Oodle
+    coverage: ManifestCoverageResult
+    assets: list[ManifestAsset]
+    tables: ExeTypeTables
+    packages: tuple[Path, int, PackagesParentIndex]
+
+
 def bootstrap_launcherless(
     target: Path,
     base_root: Path,
@@ -6501,9 +6535,14 @@ def bootstrap_launcherless(
     reuse_root: Path | None = None,
     reuse_content_root: Path | None = None,
     parallel_oodle: bool = True,
-) -> None:
+) -> LauncherlessMetadata:
     """Stage verified target metadata in a fresh, writable patch root."""
     _validate_download_workers(workers)
+    target = _io_path(target)
+    base_root = _io_path(base_root)
+    reuse_root = _io_path(reuse_root) if reuse_root is not None else None
+    reuse_content_root = _io_path(reuse_content_root) if reuse_content_root is not None else None
+    index_file = _io_path(index_file) if index_file is not None else None
     index_data = _read_launcher_index(index_file)
     launcher_index = parse_launcher_index(index_data)
     executable = _bootstrap_executable(target, base_root, reuse_root, launcher_index)
@@ -6551,7 +6590,6 @@ def bootstrap_launcherless(
         raise RepairError("Could not parse every target B.Cache manifest.")
     packages_hash = _target_packages_hash(assets)
     packages = next((asset for asset in assets if asset.namespace == "0" and asset.logical_path == "/Packages.bin"), None)
-    del assets
     if packages is None or packages_hash is None:
         raise RepairError("The target manifests do not identify Packages.bin.")
 
@@ -6579,7 +6617,7 @@ def bootstrap_launcherless(
             expected_hash=packages_hash, oodle=oodle, label="Packages", expected_size=packages.cdn_size)
         if result not in {"present", "downloaded", "repaired"}:
             raise RepairError(f"Could not obtain target Packages.bin: {detail or http_status}")
-    _load_packages_parent_index(content, oodle, expected_hash=packages_hash)
+    packages_index = _load_packages_parent_index(content, oodle, expected_hash=packages_hash)
 
     # Detect a live update while collecting the bootstrap metadata. The
     # sentinel is mutable; all subsequent assets use immutable exact hashes.
@@ -6590,6 +6628,7 @@ def bootstrap_launcherless(
         raise RepairError(f"H.Cache changed or could not be verified during bootstrap: {error or 'target changed'}")
     atomic_write(local_path(content, "0/UNMANAGED"), b"")
     print("[Launcherless] Verified target EXE, H.Cache, B.Cache and Packages.bin.")
+    return LauncherlessMetadata(target, oodle, coverage, assets, tables, packages_index)
 
 def validate_frozen_patch_runtime() -> None:
     """Fail release smoke testing if the native patch dependencies were omitted."""

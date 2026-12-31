@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import config
-import patch_engine as engine
+import cache as engine
 import patch_workflow as workflow
 
 
@@ -136,6 +136,33 @@ class PatchWorkflowTests(unittest.TestCase):
             self.assertEqual((planned, total), ([asset], asset.cdn_size))
             self.assertFalse((content / name).exists())
             self.assertEqual(old.read_bytes(), b"corrupt")
+
+    def test_capture_can_complete_after_launcher_exit(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            base = root / "base"
+            (base / "Cache.Windows").mkdir(parents=True)
+            (base / "Cache.Windows" / "H.Cache.Windows.toc").write_bytes(b"fixture")
+            out = root / "patches"
+            out.mkdir()
+            parsed = args("--steam-base", str(base), "--workers", "4", "--process", "Launcher.exe")
+            workflow.validate_capture_completion(parsed, out)
+            with self.assertRaisesRegex(engine.RepairError, "read-only input"):
+                workflow.validate_capture_completion(parsed, base)
+            session = out / "capture"
+            session.mkdir()
+            with patch.object(engine, "manifest_files", return_value=[object()]), patch.object(workflow, "run_patch_command", return_value=0) as run:
+                self.assertEqual(workflow.complete_capture(parsed, session), 0)
+                self.assertEqual(run.call_args.args[0].repair, session)
+                self.assertEqual(run.call_args.args[0].workers, 4)
+                self.assertIsNone(parsed.repair)
+                self.assertEqual(len(parsed.base_fingerprint), 64)
+
+    def test_oodle_runtime_is_under_tools(self):
+        dll = engine.bundled_oodle_path()
+        self.assertEqual(dll.parent.name, "tools")
+        self.assertEqual(dll.stat().st_size, engine.OODLE_X64_SIZE)
+        self.assertEqual(hashlib.sha256(dll.read_bytes()).hexdigest(), engine.OODLE_X64_SHA256)
 
     def test_frozen_and_source_type_cache_fingerprints_match(self):
         with tempfile.TemporaryDirectory() as temp:

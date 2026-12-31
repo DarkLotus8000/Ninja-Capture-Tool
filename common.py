@@ -21,7 +21,7 @@ from datetime import datetime
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
-VERSION = "1.0.2"
+VERSION = "2.0.0"
 
 def display_version(version: str = VERSION) -> str:
     parts = version.split(".")
@@ -178,7 +178,7 @@ def style_console_text(message: str, stream, *, status_tokens: bool = False) -> 
 
 def print_console(message: object = "", *, file=None, flush: bool = False, status_tokens: bool = False) -> None:
     stream = sys.stdout if file is None else file
-    print(style_console_text(str(message), stream, status_tokens=status_tokens), file=stream, flush=flush)
+    print(style_console_text(display_path_text(message), stream, status_tokens=status_tokens), file=stream, flush=flush)
 
 def print_error(message: object, *, flush: bool = False) -> None:
     print_console(f"ERROR: {message}", file=sys.stderr, flush=flush)
@@ -365,8 +365,43 @@ def validate_windows_capture_package() -> str:
     except importlib.metadata.PackageNotFoundError:
         return "installed"
 
+def extended_windows_path(absolute: str) -> str:
+    """Use Win32 extended paths internally, including UNC shares."""
+    import ntpath
+
+    if absolute.startswith("\\\\?\\"):
+        return absolute
+    absolute = ntpath.normpath(absolute)
+    drive, tail = ntpath.splitdrive(absolute)
+    if absolute.startswith("\\\\.\\") or not drive or (not drive.startswith("\\\\") and not tail.startswith("\\")):
+        raise ValueError(f"Expected an absolute Windows filesystem path: {absolute}")
+    if absolute.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + absolute[2:]
+    return "\\\\?\\" + absolute
+
+
+def io_path(path: Path) -> Path:
+    # Prefix even short traversal roots: descendants may cross MAX_PATH.
+    if os.name == "nt" and not str(path).startswith("\\\\?\\"):
+        return Path(extended_windows_path(os.path.abspath(path)))
+    return path
+
+def display_path_text(value: object) -> str:
+    # Remove only filesystem prefixes, leaving ordinary text/device names intact.
+    text = str(value)
+    prefix = '\\\\?\\'
+    if prefix not in text and prefix.replace('\\', '\\\\') not in text:
+        return text
+    for marker, separator in ((prefix, '\\'), (prefix.replace('\\', '\\\\'), '\\\\')):
+        text = re.sub(re.escape(marker + "UNC" + separator), lambda _: separator * 2, text, flags=re.I)
+        text = re.sub(re.escape(marker) + r"(?=[A-Za-z]:)", "", text)
+    return text
+
+def resolve_io_path(path: Path) -> Path:
+    return io_path(io_path(path).resolve())
+
 def sha256_file(path: Path) -> str:
-    with path.open("rb") as file:
+    with io_path(path).open("rb") as file:
         return hashlib.file_digest(file, "sha256").hexdigest()
 
 def parse_version(value: str) -> tuple[int, ...]:
@@ -524,13 +559,13 @@ def validate_existing_session_root(path: Path, label: str = "Capture session pat
 
 def path_is_reparse_point(path: Path) -> bool:
     try:
-        info = path.lstat()
+        info = io_path(path).lstat()
     except FileNotFoundError:
         return False
     except OSError:
-        return path.is_symlink()
+        return io_path(path).is_symlink()
     attributes = int(getattr(info, "st_file_attributes", 0) or 0)
-    return path.is_symlink() or bool(attributes & int(getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)))
+    return io_path(path).is_symlink() or bool(attributes & int(getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)))
 
 def resolve_session_output_path(
     path: Path | str,
@@ -552,7 +587,7 @@ def resolve_session_output_path(
     validate_existing_session_root(raw, label)
     if reject_existing_reparse and path_is_reparse_point(raw):
         raise RuntimeError(f"{label} cannot be a symbolic link, junction, or reparse point: {raw}")
-    resolved = raw.resolve()
+    resolved = Path(display_path_text(resolve_io_path(raw)))
     validate_windows_full_path(resolved, label)
     validate_existing_session_root(resolved, label)
     return resolved
@@ -594,6 +629,7 @@ def format_bytes(size: int) -> str:
     raise AssertionError("unreachable")
 
 def atomic_write_json(path: Path, value: object) -> None:
+    path = io_path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     with _ATOMIC_JSON_WRITE_LOCK:
         temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
@@ -605,6 +641,7 @@ def atomic_write_json(path: Path, value: object) -> None:
 
 def ensure_directory_writable(path: Path, label: str) -> None:
     validate_windows_full_path(path, f"{label} path")
+    path = io_path(path)
     if path.exists() and not path.is_dir():
         raise RuntimeError(f"{label} path is not a directory: {path}")
     try:
@@ -623,14 +660,14 @@ def prepare_runtime_state_directory() -> None:
 
 def prepare_output_directory(output_root: Path) -> int:
     ensure_directory_writable(output_root, "Output directory")
-    return shutil.disk_usage(output_root).free
+    return shutil.disk_usage(io_path(output_root)).free
 
 def _capture_temp_marker(temp_root: Path) -> Path:
     return temp_root / ".nct-owned"
 
 def _capture_temp_is_owned(temp_root: Path) -> bool:
     marker = _capture_temp_marker(temp_root)
-    if temp_root.is_symlink() or not temp_root.is_dir() or marker.is_symlink() or not marker.is_file():
+    if path_is_reparse_point(temp_root) or not temp_root.is_dir() or path_is_reparse_point(marker) or not marker.is_file():
         return False
     try:
         return marker.read_text(encoding="ascii") == "Ninja Capture Tool temporary workspace\n"
@@ -638,7 +675,7 @@ def _capture_temp_is_owned(temp_root: Path) -> bool:
         return False
 
 def clear_stale_capture_temp(output_root: Path) -> bool:
-    temp_root = output_root / ".temp"
+    temp_root = io_path(output_root / ".temp")
     if not temp_root.exists() and not temp_root.is_symlink():
         return False
     if not _capture_temp_is_owned(temp_root):
@@ -670,7 +707,7 @@ def clear_stale_capture_temp(output_root: Path) -> bool:
     return had_stale_payload
 
 def prepare_capture_temp_root(output_root: Path) -> Path:
-    temp_root = output_root / ".temp"
+    temp_root = io_path(output_root / ".temp")
     if temp_root.exists() or temp_root.is_symlink():
         if _capture_temp_is_owned(temp_root):
             return temp_root
@@ -689,6 +726,7 @@ def prepare_capture_temp_root(output_root: Path) -> Path:
     return temp_root
 
 def remove_capture_temp_root(temp_root: Path) -> None:
+    temp_root = io_path(temp_root)
     if not temp_root.exists() and not temp_root.is_symlink():
         return
     if not _capture_temp_is_owned(temp_root):
@@ -705,14 +743,14 @@ def _session_identifier_is_available(output_root: Path, session_id: str) -> bool
     log_path, manifest_path = session_artifact_paths(output_root, session_id)
     session = output_root / session_id
     return (
-        not session.exists()
-        and not log_path.exists()
-        and not manifest_path.exists()
+        not io_path(session).exists()
+        and not io_path(log_path).exists()
+        and not io_path(manifest_path).exists()
         and not session_manifest_paths_for_capture_directory(session)
     )
 
 def allocate_session_identifier(output_root: Path, now: datetime | None = None) -> str:
-    output_root.mkdir(parents=True, exist_ok=True)
+    io_path(output_root).mkdir(parents=True, exist_ok=True)
     moment = now or datetime.now().astimezone()
     base_name = moment.strftime("%Y-%m-%d_%H-%M-%S")
     for index in range(1, 10000):
@@ -722,7 +760,7 @@ def allocate_session_identifier(output_root: Path, now: datetime | None = None) 
     raise RuntimeError("Could not allocate a unique capture session identifier.")
 
 def create_session_directory(output_root: Path, now: datetime | None = None) -> Path:
-    output_root.mkdir(parents=True, exist_ok=True)
+    io_path(output_root).mkdir(parents=True, exist_ok=True)
     # The directory name is also the metadata prefix for automatic sessions, so
     # avoid collisions with both existing capture directories and sidecar files.
     moment = now or datetime.now().astimezone()
@@ -733,7 +771,7 @@ def create_session_directory(output_root: Path, now: datetime | None = None) -> 
             continue
         session = output_root / name
         try:
-            session.mkdir()
+            io_path(session).mkdir()
         except FileExistsError:
             continue
         return session
@@ -742,28 +780,28 @@ def create_session_directory(output_root: Path, now: datetime | None = None) -> 
 def create_named_session_directory(output_root: Path, base_name: str) -> Path:
     if not _SESSION_VERSION_NAME_RE.fullmatch(base_name):
         raise RuntimeError(f"Invalid automatic session name: {base_name!r}")
-    output_root.mkdir(parents=True, exist_ok=True)
+    io_path(output_root).mkdir(parents=True, exist_ok=True)
     for index in range(1, 10000):
         name = base_name if index == 1 else f"{base_name}_{index}"
         if not _session_identifier_is_available(output_root, name):
             continue
         session = output_root / name
         try:
-            session.mkdir()
+            io_path(session).mkdir()
         except FileExistsError:
             continue
         return session
     raise RuntimeError("Could not allocate a unique version-named capture session directory.")
 
 def session_manifest_paths_for_capture_directory(session: Path) -> list[Path]:
-    if not session.parent.is_dir():
+    if not io_path(session.parent).is_dir():
         return []
     target = session.name.casefold()
     matches: list[Path] = []
-    for manifest_path in session.parent.glob("*_session.json"):
+    for manifest_path in io_path(session.parent).glob("*_session.json"):
         manifest = load_capture_session_manifest(manifest_path)
         if manifest is not None and str(manifest.get("capture_directory", "")).casefold() == target:
-            matches.append(manifest_path)
+            matches.append(Path(display_path_text(manifest_path)))
     return matches
 
 def create_exact_session_directory(path: Path) -> Path:
@@ -777,17 +815,17 @@ def create_exact_session_directory(path: Path) -> Path:
             f"Capture session path already exists and session metadata already refers to this directory name: {path}. "
             "Move or remove the old session metadata before reusing the name."
         )
-    if path.exists():
-        if not path.is_dir():
+    if io_path(path).exists():
+        if not io_path(path).is_dir():
             raise RuntimeError(f"Capture session path is not a directory: {path}")
         try:
-            if next(path.iterdir(), None) is not None:
+            if next(io_path(path).iterdir(), None) is not None:
                 raise RuntimeError(f"Capture session path already exists and is not empty: {path}")
         except OSError as exc:
             raise RuntimeError(f"Could not inspect capture session directory {path}: {exc}") from exc
         return path
     try:
-        path.mkdir(parents=True)
+        io_path(path).mkdir(parents=True)
     except FileExistsError:
         raise RuntimeError(f"Capture session path already exists and could not be claimed safely: {path}") from None
     except OSError as exc:
@@ -799,7 +837,7 @@ def current_timestamp() -> str:
 
 def read_json_object(path: Path) -> dict[str, Any]:
     try:
-        value = parse_json(path.read_text(encoding="utf-8"))
+        value = parse_json(io_path(path).read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         raise RuntimeError(f"Could not read JSON file {path}: {exc}") from exc
     if not isinstance(value, dict):
@@ -829,7 +867,7 @@ def reconcile_interrupted_session_manifest(
     manifest: dict[str, Any],
 ) -> tuple[int, list[str]]:
     """Add files that reached OpenWF/Content before an interrupted metadata flush."""
-    content_root = session / "OpenWF" / "Content"
+    content_root = io_path(session / "OpenWF" / "Content")
     if content_root.is_symlink() or not content_root.is_dir():
         return 0, []
     files = manifest.get("files")
@@ -847,7 +885,7 @@ def reconcile_interrupted_session_manifest(
             safe_directories: list[str] = []
             for name in directory_names:
                 candidate = current / name
-                if candidate.is_symlink():
+                if path_is_reparse_point(candidate):
                     warnings.append(f"Skipped symbolic link while reconciling interrupted capture metadata: {candidate}")
                 else:
                     safe_directories.append(name)
@@ -893,7 +931,7 @@ def reconcile_interrupted_session_manifest(
     return recovered, warnings
 
 def load_capture_session_manifest(manifest_path: Path) -> dict[str, Any] | None:
-    if manifest_path.is_symlink() or not manifest_path.is_file():
+    if io_path(manifest_path).is_symlink() or not io_path(manifest_path).is_file():
         return None
     try:
         manifest = read_json_object(manifest_path)
@@ -932,6 +970,7 @@ def load_capture_session_manifest(manifest_path: Path) -> dict[str, Any] | None:
     return manifest
 
 def remove_empty_capture_session_directory(session: Path, *, remove_root: bool) -> None:
+    session = io_path(session)
     if remove_root:
         shutil.rmtree(session)
         return
@@ -947,6 +986,7 @@ def remove_empty_capture_session_directory(session: Path, *, remove_root: bool) 
             pass
 
 def session_has_payload(session: Path) -> bool:
+    session = io_path(session)
     try:
         return any(path.is_symlink() or path.is_file() for path in session.rglob("*"))
     except OSError:
@@ -1081,7 +1121,7 @@ def recover_stale_sessions(output_root: Path) -> tuple[int, list[str]]:
         marked, child_warnings, _ = _recover_stale_session(session, manifest_paths[0])
         interrupted += marked
         warnings.extend(child_warnings)
-    return interrupted, warnings
+    return interrupted, [display_path_text(warning) for warning in warnings]
 
 def utf16_units(value: str) -> int:
     return len(value.encode("utf-16-le")) // 2

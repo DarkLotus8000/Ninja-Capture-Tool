@@ -13,12 +13,13 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable
 from datetime import datetime
+from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import urlsplit
 
 import common
 
-WARFRAME_VERSION_URL = "https://conduit.browse.wf/current-version"
+WARFRAME_VERSION_URL = "https://www.warframe.com/en/patch-notes"
 WARFRAME_STEAM_APP_ID = 230410
 WARFRAME_STEAM_DEPOT_ID = 230411
 STEAM_MANIFEST_MIN_VALID_SIZE = 10 * 1024**3
@@ -757,13 +758,85 @@ def steam_manifest_with_cache_fallback(
     cached["live_error"] = error
     return cached, None
 
+_PC_PATCH_PATH = re.compile(r"/(?:en/)?patch-notes/pc/([0-9]+(?:-[0-9]+){1,3})/?$")
+_PATCH_TITLE_VERSION = re.compile(r"(?<![\d.])([0-9]+(?:\.[0-9]+){1,3})(?:\s*\+\s*[0-9]+(?:\.[0-9]+){1,3})*")
+
+
+def _version_from_patch_title(base: tuple[int, ...], title: str) -> tuple[int, ...]:
+    # The slug can omit a fourth component, e.g. 44-1-4 for 44.1.4.1.
+    # Combined hotfixes also use abbreviated suffixes, e.g. 45.0.5 + 5.1.
+    for match in _PATCH_TITLE_VERSION.finditer(title):
+        first, *suffixes = (
+            tuple(map(int, part.strip().split("."))) for part in match.group().split("+")
+        )
+        if first[:len(base)] != base:
+            continue
+        versions = [first]
+        for suffix in suffixes:
+            if suffix[:len(base)] == base:
+                versions.append(suffix)
+                continue
+            for overlap in range(min(len(base), len(suffix) - 1), 0, -1):
+                if base[-overlap:] == suffix[:overlap]:
+                    combined = base + suffix[overlap:]
+                    if len(combined) <= 4:
+                        versions.append(combined)
+                    break
+        return max(versions)
+    return base
+
+
+class _PCPatchNotesParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.versions: list[tuple[int, ...]] = []
+        self.base: tuple[int, ...] | None = None
+        self.title: list[str] = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag != "a":
+            return
+        self.base = None
+        self.title.clear()
+        href = dict(attrs).get("href")
+        if not href:
+            return
+        url = urlsplit(href)
+        if url.netloc and (url.scheme not in {"", "https"} or url.netloc.lower() != "www.warframe.com"):
+            return
+        if url.scheme and url.scheme != "https":
+            return
+        match = _PC_PATCH_PATH.fullmatch(url.path)
+        if match:
+            self.base = tuple(map(int, match.group(1).split("-")))
+
+    def handle_data(self, data):
+        if self.base is not None:
+            self.title.append(data)
+
+    def handle_endtag(self, tag):
+        if tag == "a" and self.base is not None:
+            self.versions.append(_version_from_patch_title(self.base, "".join(self.title)))
+            self.base = None
+            self.title.clear()
+
+
+def parse_warframe_patch_notes(html: str) -> str:
+    parser = _PCPatchNotesParser()
+    parser.feed(html)
+    parser.close()
+    if not parser.versions:
+        raise RuntimeError("no PC patch versions found on the official patch notes index")
+    return ".".join(map(str, max(parser.versions)))
+
+
 def fetch_current_warframe_version(timeout: float = 30.0) -> str:
     from common import VERSION
     request = urllib.request.Request(
         WARFRAME_VERSION_URL,
         headers={
             "User-Agent": f"NinjaCaptureTool/{VERSION}",
-            "Accept": "text/plain",
+            "Accept": "text/html",
             "Cache-Control": "no-cache",
             "Pragma": "no-cache",
         },
@@ -773,9 +846,9 @@ def fetch_current_warframe_version(timeout: float = 30.0) -> str:
     try:
         with opener.open(request, timeout=timeout) as response:
             final = urlsplit(response.geturl())
-            if final.scheme.casefold() != "https" or (final.hostname or "").casefold() != "conduit.browse.wf":
+            if final.scheme.casefold() != "https" or (final.hostname or "").casefold() != "www.warframe.com":
                 raise RuntimeError("version endpoint redirected to an unexpected host")
-            payload = response.read(65)
+            payload = response.read(8 * 1024**2 + 1)
     except urllib.error.HTTPError as exc:
         raise RuntimeError(f"HTTP {exc.code}") from exc
     except urllib.error.URLError as exc:
@@ -783,15 +856,9 @@ def fetch_current_warframe_version(timeout: float = 30.0) -> str:
         raise RuntimeError(str(reason)) from exc
     except TimeoutError as exc:
         raise RuntimeError("request timed out") from exc
-    if len(payload) > 64:
-        raise RuntimeError("response was unexpectedly large")
-    try:
-        version = payload.decode("ascii").strip()
-    except UnicodeDecodeError as exc:
-        raise RuntimeError("response was not ASCII text") from exc
-    if not _WARFRAME_VERSION_RE.fullmatch(version):
-        raise RuntimeError(f"invalid version string: {version!r}")
-    return version
+    if len(payload) > 8 * 1024**2:
+        raise RuntimeError("patch notes index was unexpectedly large")
+    return parse_warframe_patch_notes(payload.decode("utf-8", errors="replace"))
 
 def summarize_warframe_live_query_error(error: str | None) -> str:
     text = normalize_live_query_error(error)

@@ -704,7 +704,7 @@ def main(argv: list[str] | None = None) -> int:
     if smoke_test == "frozen-capture":
         try:
             if getattr(sys, "frozen", False):
-                from patch_engine import validate_frozen_patch_runtime
+                from cache import validate_frozen_patch_runtime
                 validate_frozen_patch_runtime()
             return capture.run_frozen_capture_smoke_test()
         except Exception as exc:
@@ -855,6 +855,11 @@ def main(argv: list[str] | None = None) -> int:
                 except KeyboardInterrupt:
                     return 0
 
+                if args.steam_base is not None:
+                    from patch_workflow import validate_capture_completion
+                    metadata_root = options["output_path"].parent if options["output_path"] is not None else options["output_root"]
+                    validate_capture_completion(args, metadata_root)
+
                 mode = str(options["capture_mode"])
                 nct_runtime.show_console_window()
                 session = None
@@ -913,6 +918,20 @@ def main(argv: list[str] | None = None) -> int:
                         session.cleanup()
                 if session.failed is True:
                     return 1
+                if (args.steam_base is not None and session.cleaned_up and not session.console_closing
+                        and session.session_root is not None and session.end_reason in {"stop_on_exit", "ctrl_c"}):
+                    from patch_workflow import complete_capture
+                    # Capture's control handler consumes Ctrl+C. Restore normal interruption
+                    # behavior for the one-shot completion after the proxy has stopped.
+                    if _CONSOLE_HANDLER is not None:
+                        ctypes.windll.kernel32.SetConsoleCtrlHandler(_CONSOLE_HANDLER, False)
+                    signal.signal(signal.SIGINT, signal.default_int_handler)
+                    try:
+                        with nct_runtime.suspend_console_quick_edit():
+                            return complete_capture(args, session.session_root)
+                    except KeyboardInterrupt:
+                        print_warning("Patch completion interrupted by user.")
+                        return 130
         except CaptureBusyError:
             if invoked_from_elevation_task and elevation_request_id is not None:
                 elevation.acknowledge_elevation_request(elevation_request_id, status="busy")
