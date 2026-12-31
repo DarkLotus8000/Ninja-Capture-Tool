@@ -52,6 +52,39 @@ For an **Update Patch**, start from the original, unupdated Steam manifest base 
 - `-v, --version` - Show the Ninja Capture Tool version
 - `-h, --help` - Show the help message
 
+## Launcherless update patches and repair
+
+Create a patch without launching Warframe or modifying its original Steam base:
+
+```bat
+NinjaCaptureTool.exe --launcherless --steam-base "D:\Warframe\Base" --output "D:\Patches\Hotfix"
+```
+
+Complete an existing captured patch:
+
+```bat
+NinjaCaptureTool.exe --repair "D:\Patches\Hotfix" --steam-base "D:\Warframe\Base"
+```
+
+Launcherless is experimental. It uses the current target index, H.Cache, B.Cache and Packages.bin, compares individual cache objects against the original base, and downloads only missing/changed objects (plus required metadata and FontCache coverage). It does not run the launcher or download entire Cache.Windows archives. The Steam base and previous patches are read-only. A nonzero exit means the patch is incomplete.
+
+- `-L, --launcherless` - Create a new update patch without the launcher
+- `-R, --repair PATCH` - Complete an existing capture in place
+- `-b, --steam-base DIRECTORY` - Original Steam base or Cache.Windows; required
+- `-e, --reuse-patch DIRECTORY` - Reuse integrity-verified exact CDN objects from an older patch
+- `-j, --workers N` - Worker limit (1–1024; all logical CPU cores by default); aliases: `--download-workers`, `--download-threads`
+- `-q, --only-stripped` - Export changed/new stripped assets into a separate new output directory
+- `-Q, --no-stripped` - Exclude stripped assets from completion (does not delete already-captured files)
+- `-o, --output DIRECTORY` - New launcherless/stripped output; defaults to a timestamped directory under output/
+- `-t, --type-cache DIRECTORY` / `-T, --no-type-cache` - Override or disable the default TypeCache/ directory
+- `-I, --index FILE` - Supply the current target index.txt if automatic retrieval fails
+- `-M, --manifest-type HEX` - Specify the target H/B.Cache type if automatic detection fails
+- `-F, --base-fingerprint SHA256` - Require a matching original base H.TOC fingerprint
+- `-O, --serial-oodle` - Serialize Oodle decompression if concurrent decoding causes issues
+- `-l, --openwf-log FILE` - Use current-session OpenWF missing-object requests as fallback evidence
+
+These options apply to one-shot launcherless/repair modes, not proxy capture. The cache and download engine is based on [Warframe Patch Repair](https://github.com/DarkLotus8000/Warframe-Patch-Repair). TypeCache is enabled by default beside the tool.
+
 ## Build a release
 
 Set `VERSION` in `common.py`, then run:

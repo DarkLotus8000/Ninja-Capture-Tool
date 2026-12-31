@@ -43,3 +43,6 @@ env/
 .vscode/
 .idea/
 .vs/
+
+# Persistent executable type tables
+TypeCache/

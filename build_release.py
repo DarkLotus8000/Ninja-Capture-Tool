@@ -73,6 +73,9 @@ RELEASE_SOURCE_FILES = (
     "LICENSE",
     "build_release.py",
     "capture.py",
+    "patch_engine.py",
+    "patch_workflow.py",
+    "oo2core_9.dll",
     "common.py",
     "config.py",
     "config.json",
@@ -94,6 +97,8 @@ RELEASE_SOURCE_FILES = (
     "tests/support.py",
     "tests/test_build_release.py",
     "tests/test_capture.py",
+    "tests/test_patch_workflow.py",
+    "tests/test_patch_engine.py",
     "tests/test_config.py",
     "tests/test_elevation.py",
     "tests/test_entrypoint.py",
@@ -546,6 +551,18 @@ def pyinstaller_command(
         "steam",
         "--recursive-copy-metadata",
         "pysteam-client",
+        "--collect-all",
+        "capstone",
+        "--collect-all",
+        "google_crc32c",
+        "--collect-all",
+        "pycurl",
+        "--copy-metadata",
+        "capstone",
+        "--copy-metadata",
+        "pefile",
+        "--add-binary",
+        str(ROOT / "oo2core_9.dll") + ";.",
         str(ROOT / "ninja_capture_tool.py"),
     ]
 
@@ -777,7 +794,7 @@ def collect_third_party_licenses(stage: Path) -> None:
 
     missing: list[str] = []
     distributions: dict[str, importlib.metadata.Distribution] = {}
-    for root_name in ("mitmproxy", "pysteam-client"):
+    for root_name in ("mitmproxy", "pysteam-client", "pefile", "capstone", "google-crc32c", "pycurl"):
         extras = frozenset({"client"}) if root_name == "pysteam-client" else frozenset()
         for distribution in dependency_closure(root_name, extras=extras):
             key = normalized_distribution_name(distribution.metadata["Name"] or "")

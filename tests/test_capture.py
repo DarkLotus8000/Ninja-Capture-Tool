@@ -1663,12 +1663,13 @@ class CaptureTests(NctTestBase):
                 url="https://content.warframe.com/Tools/windows/x64/discord_game_sdk.dll.hash.lzma",
                 content_length="2048",
             )
+            flow.client_conn = SimpleNamespace(_nct_process_name="Launcher.exe", _nct_process_pid=42)
             output = io.StringIO()
             with contextlib.redirect_stdout(output):
                 addon.responseheaders(flow)
             self.assertIs(flow.response.stream, capture.passthrough_stream)
             self.assertIn(
-                "[Filtered] /Tools/windows/x64/discord_game_sdk.dll.hash.lzma",
+                "[Filtered] /Tools/windows/x64/discord_game_sdk.dll.hash.lzma | Process: Launcher.exe (PID 42)",
                 output.getvalue(),
             )
             self.assertNotIn("| 200 |", output.getvalue())
@@ -3160,6 +3161,10 @@ class CaptureTests(NctTestBase):
             [
                 f"mitmproxy=={common.MITMPROXY_VERSION}",
                 f"pysteam-client[client]=={common.STEAM_CLIENT_VERSION}",
+                "pefile==2023.2.7",
+                "capstone==5.0.1",
+                "google-crc32c==1.9.0",
+                "pycurl==7.48.0",
             ],
         )
 

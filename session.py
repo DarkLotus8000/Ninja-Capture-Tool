@@ -2561,6 +2561,16 @@ class CaptureSession(LiveTrackingMixin):
                     self.log(f"[Recovery] Recovery data was kept at: {common.proxy_recovery_file()}")
 
             worker_stopped = self._stop_worker(fast=closing)
+            # Console close has a short OS deadline. Once the worker has exited,
+            # remove the owned workspace before waiting on pipes or large metadata.
+            # Retry later through the normal cleanup path if it was still locked.
+            temp_removed = False
+            if closing and worker_stopped and self.temp_root is not None:
+                try:
+                    common.remove_capture_temp_root(self.temp_root)
+                    temp_removed = True
+                except (OSError, RuntimeError):
+                    pass
             worker_finalized = worker_stopped and self._finalize_worker_state(timeout=0.25 if closing else 1.5)
             if not worker_finalized:
                 # Do not finalize metadata, remove temporary capture data, close
@@ -2620,7 +2630,7 @@ class CaptureSession(LiveTrackingMixin):
             # is no longer needed. Remove it on every normal shutdown, including an X
             # / console-window close, instead of deliberately leaving it for recovery
             # on the next launch.
-            if self.session_root is not None and self.temp_root is not None:
+            if not temp_removed and self.session_root is not None and self.temp_root is not None:
                 try:
                     common.remove_capture_temp_root(self.temp_root)
                 except Exception as exc:

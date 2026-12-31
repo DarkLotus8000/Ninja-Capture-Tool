@@ -319,6 +319,57 @@ class ErrorArgumentParser(argparse.ArgumentParser):
         print_error(message)
         self.exit(2)
 
+def validate_worker_count(value: str) -> int:
+    try:
+        count = int(value)
+    except ValueError:
+        count = 0
+    if not 1 <= count <= 1024:
+        raise argparse.ArgumentTypeError("workers must be an integer from 1 to 1024")
+    return count
+
+def validate_manifest_type(value: str) -> int:
+    try:
+        type_id = int(value, 16)
+    except ValueError:
+        type_id = -1
+    if not 0 <= type_id <= 0xFFFF:
+        raise argparse.ArgumentTypeError("manifest type must be hexadecimal (0–FFFF)")
+    return type_id
+
+def validate_base_fingerprint(value: str) -> str:
+    if len(value) != 64 or any(char not in "0123456789abcdefABCDEF" for char in value):
+        raise argparse.ArgumentTypeError("base fingerprint must be 64 hexadecimal characters")
+    return value.lower()
+
+def validate_patch_arguments(parser: argparse.ArgumentParser, args: argparse.Namespace) -> bool:
+    patch_mode = args.launcherless or args.repair is not None
+    patch_options = (
+        args.steam_base, args.reuse_patch, args.workers, args.type_cache,
+        args.no_type_cache, args.index, args.manifest_type, args.base_fingerprint,
+        args.serial_oodle, args.openwf_log, args.section_mode != "all",
+    )
+    if not patch_mode:
+        if any(value is not None and value is not False for value in patch_options):
+            parser.error("Patch options require --launcherless or --repair")
+        return False
+    if args.steam_base is None:
+        parser.error("--steam-base is required for launcherless creation or repair")
+    if args.repair is not None and (args.index is not None or args.manifest_type is not None):
+        parser.error("--index and --manifest-type require --launcherless")
+    if args.repair is not None and args.output is not None and args.section_mode != "only-stripped":
+        parser.error("--repair modifies the patch in place; --output requires --only-stripped")
+    if any((args.capture_mode is not None, args.process is not None, args.stop_on_exit is not None,
+            args.stop_on_exit_delay is not None, args.proxy_port is not None, args.version_session_name,
+            args.debug is not None, args.live_check_interval_seconds is not None,
+            args.upstream_proxy is not None, args.remove_elevation_task, args.remove_https_certificate,
+            args.auto_update, args.no_auto_update, args.check_update)):
+        parser.error("Patch commands cannot be combined with capture or maintenance options")
+    # Capture's --output is a string; convert it only in the one-shot workflow.
+    if args.output is not None:
+        args.output = Path(args.output)
+    return True
+
 def build_argument_parser() -> argparse.ArgumentParser:
     parser = ErrorArgumentParser(
         description="Capture Warframe CDN responses for OpenWF.",
@@ -462,6 +513,37 @@ def build_argument_parser() -> argparse.ArgumentParser:
         action=SingleUseStoreTrueAction,
         help="Check GitHub Releases for a newer version without installing it",
     )
+    patch_modes = parser.add_mutually_exclusive_group()
+    patch_modes.add_argument("-L", "--launcherless", action=SingleUseStoreTrueAction,
+                             help="Create an update patch without the launcher (experimental)")
+    patch_modes.add_argument("-R", "--repair", type=Path, action=SingleUseStoreAction, metavar="PATCH",
+                             help="Complete an existing captured update patch")
+    parser.add_argument("-b", "--steam-base", "--base", type=Path, action=SingleUseStoreAction, metavar="DIRECTORY",
+                        help="Original, unupdated Steam base (read-only)")
+    parser.add_argument("-e", "--reuse-patch", type=Path, action=SingleUseStoreAction, metavar="DIRECTORY",
+                        help="Reuse verified objects from a previous patch (read-only)")
+    parser.add_argument("-j", "--workers", "--download-workers", "--download-threads", type=validate_worker_count,
+                        action=SingleUseStoreAction, metavar="N",
+                        help="Patch worker count (1–1024; default: all logical CPU cores)")
+    section_group = parser.add_mutually_exclusive_group()
+    section_group.add_argument("-q", "--only-stripped", "--stripped-only", dest="section_mode", action="store_const",
+                               const="only-stripped", default="all", help="Export only changed/new stripped assets")
+    section_group.add_argument("-Q", "--no-stripped", dest="section_mode", action="store_const",
+                               const="no-stripped", help="Exclude stripped assets from patch completion")
+    type_cache_group = parser.add_mutually_exclusive_group()
+    type_cache_group.add_argument("-t", "--type-cache", type=Path, action=SingleUseStoreAction, metavar="DIRECTORY",
+                                  help="Override the TypeCache directory")
+    type_cache_group.add_argument("-T", "--no-type-cache", action=SingleUseStoreTrueAction,
+                                  help="Disable persistent executable type caching")
+    parser.add_argument("-I", "--index", type=Path, action=SingleUseStoreAction, metavar="FILE",
+                        help="Use a captured target index.txt in launcherless mode")
+    parser.add_argument("-M", "--manifest-type", type=validate_manifest_type, action=SingleUseStoreAction, metavar="HEX",
+                        help="Specify the target H/B.Cache type when EXE type evidence is unavailable")
+    parser.add_argument("-F", "--base-fingerprint", type=validate_base_fingerprint, action=SingleUseStoreAction, metavar="SHA256",
+                        help="Require a matching original Steam H.TOC fingerprint")
+    parser.add_argument("-O", "--serial-oodle", action=SingleUseStoreTrueAction, help="Serialize Oodle decoding")
+    parser.add_argument("-l", "--openwf-log", type=Path, action=SingleUseStoreAction, metavar="FILE",
+                        help="Use current-session OpenWF missing-object requests as fallback evidence")
     parser.add_version_argument()
     parser.add_help_argument()
     return parser

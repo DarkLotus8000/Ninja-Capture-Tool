@@ -703,6 +703,9 @@ def main(argv: list[str] | None = None) -> int:
     smoke_test = os.environ.get("NCT_SMOKE_TEST") if os.environ.get(RELEASE_BUILD_ENV) == "1" else None
     if smoke_test == "frozen-capture":
         try:
+            if getattr(sys, "frozen", False):
+                from patch_engine import validate_frozen_patch_runtime
+                validate_frozen_patch_runtime()
             return capture.run_frozen_capture_smoke_test()
         except Exception as exc:
             print_error(f"Frozen capture smoke test failed: {exc}")
@@ -721,12 +724,24 @@ def main(argv: list[str] | None = None) -> int:
         nct_config.build_argument_parser().error("--remove-elevation-task must be used without other arguments")
     if any(argument in {"-C", "--remove-https-certificate"} for argument in actual_argv) and actual_argv not in (["-C"], ["--remove-https-certificate"]):
         nct_config.build_argument_parser().error("--remove-https-certificate must be used without other arguments")
+    parser = nct_config.build_argument_parser()
+    args = parser.parse_args(actual_argv)
+    if nct_config.validate_patch_arguments(parser, args):
+        nct_runtime.show_console_window()
+        from patch_workflow import run_patch_command
+        try:
+            with capture_lock(), nct_runtime.suspend_console_quick_edit():
+                return run_patch_command(args)
+        except KeyboardInterrupt:
+            print_warning("Interrupted by user.")
+            return 130
+        except Exception as exc:
+            print_error(exc)
+            return 1
     early_update_result = handle_early_update_request(actual_argv)
     if early_update_result is not None:
         return early_update_result
 
-    parser = nct_config.build_argument_parser()
-    args = parser.parse_args(actual_argv)
     try:
         if args.remove_elevation_task:
             nct_runtime.show_console_window()

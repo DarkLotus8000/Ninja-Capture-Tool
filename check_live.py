@@ -813,8 +813,6 @@ class LiveTrackingMixin:
         logger = self.logger
         lock = logger.console_lock if logger is not None else self.live_status_console_lock
         with lock:
-            if logger is not None:
-                logger._clear_progress_locked()
             row = self.live_status_rows.get(key)
             if not initial and row is not None and previous_text is not None and not self.suppress_console_output:
                 rewritten_row = runtime.rewrite_console_status_row(row, previous_text, text)
@@ -825,6 +823,8 @@ class LiveTrackingMixin:
             self.live_status_texts[key] = text
             if self.suppress_console_output:
                 return
+            if logger is not None:
+                logger._clear_progress_locked()
             new_row = runtime.console_status_row(text)
             common.print_console(text, flush=True)
             self.live_status_rows[key] = new_row

@@ -35,6 +35,8 @@ from common import (
     is_windows_reserved_device_name,
 )
 
+from patch_engine import crc32c
+
 DNS_CACHE_MAX_IPS = 4096
 DNS_CACHE_MAX_NAMES_PER_IP = 8
 DISK_SAFETY_HEADROOM_BYTES = 64 * 1024 * 1024
@@ -52,19 +54,6 @@ MANUAL_H_CACHE_USER_AGENT = (
 
 class CaptureDrainRequested(RuntimeError):
     pass
-
-def crc32c(data: bytes) -> int:
-    table: list[int] = []
-    for value in range(256):
-        crc = value
-        for _ in range(8):
-            crc = (crc >> 1) ^ (0x82F63B78 if crc & 1 else 0)
-        table.append(crc)
-
-    crc = 0xFFFFFFFF
-    for byte in data:
-        crc = table[(crc ^ byte) & 0xFF] ^ (crc >> 8)
-    return crc ^ 0xFFFFFFFF
 
 def manual_h_cache_url_is_allowed(value: str) -> bool:
     try:
@@ -913,7 +902,7 @@ class CaptureStore:
         ):
             return False
         expected_crc = struct.unpack_from("<I", raw, len(raw) - 4)[0]
-        return crc32c(raw[:-4]) == expected_crc
+        return crc32c(raw, end=len(raw) - 4) == expected_crc
 
     def _publish_validated_unmanaged(self, manifest_type: str) -> bool:
         with self.lock:
@@ -1400,11 +1389,12 @@ class CaptureStore:
             self.manifest["skipped_http"] = int(self.manifest.get("skipped_http", 0)) + 1
             self._persist_manifest()
 
-    def record_filtered_root_path(self, path: str) -> None:
+    def record_filtered_root_path(self, path: str, process_name: str | None = None, process_pid: int | None = None) -> None:
         with self.lock:
             self.manifest["filtered_root_paths"] = int(self.manifest.get("filtered_root_paths", 0)) + 1
             self._persist_manifest()
-        self.log(f"[Filtered] {path}")
+        provenance = f" | Process: {process_name} (PID {process_pid})" if process_name is not None and process_pid is not None else " | Process: unknown"
+        self.log(f"[Filtered] {path}{provenance}")
 
     def record_extraction_error(self, message: str, exc: BaseException | None = None) -> None:
         is_disk_full = isinstance(exc, OSError) and exc.errno == errno.ENOSPC
@@ -2602,8 +2592,9 @@ class CaptureAddon:
             expected_size = response_content_length(response)
             store.record_target_response(status)
 
+            process_name, process_pid = self._flow_process_provenance(flow)
             if is_filtered_root_url(url):
-                store.record_filtered_root_path(path)
+                store.record_filtered_root_path(path, process_name, process_pid)
                 response.stream = passthrough_stream
                 return
             if status == 206:
@@ -2624,7 +2615,6 @@ class CaptureAddon:
                 response.stream = passthrough_stream
                 return
 
-            process_name, process_pid = self._flow_process_provenance(flow)
             try:
                 writer = store.begin(
                     url,
