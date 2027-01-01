@@ -107,12 +107,12 @@ def source_tree_artifacts(root: Path = ROOT) -> list[str]:
     for current_root, directories, filenames in os.walk(root):
         current = Path(current_root)
         for directory in list(directories):
-            if directory == ".git" or (current == root and directory.casefold() in {
+            if directory in {".git", "__pycache__"} or (current == root and directory.casefold() in {
                 "output", "typecache", "release", "release_temp", "temp", ".venv", "venv", "env",
             }):
                 directories.remove(directory)
                 continue
-            if directory in {".pytest_cache", ".mypy_cache", ".ruff_cache", "htmlcov", "__pycache__"}:
+            if directory in {".pytest_cache", ".mypy_cache", ".ruff_cache", "htmlcov"}:
                 path = current / directory
                 artifacts.append(path.relative_to(root).as_posix() + "/")
                 directories.remove(directory)
@@ -866,6 +866,8 @@ def release_managed_file_hashes(stage: Path) -> dict[str, str]:
         if not path.is_file():
             continue
         relative = path.relative_to(stage).as_posix()
+        if "__pycache__" in relative.casefold().split("/"):
+            raise RuntimeError(f"Python cache file found in release staging: {relative}")
         if path.name.casefold() in {"install_requirements.bat", "requirements-build.txt", "agents.md", "claude.md"}:
             raise RuntimeError(f"Source-only build file found in release staging: {relative}")
         if relative == RELEASE_MANIFEST_FILE or relative in PRESERVED_RELEASE_FILES:

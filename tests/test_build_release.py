@@ -106,6 +106,16 @@ class BuildReleaseTests(NctTestBase):
             (root / "source.pyc").write_bytes(b"cache")
             self.assertEqual(build_release.source_tree_artifacts(root), ["source.pyc"])
 
+    def test_release_cleanliness_allows_python_bytecode_cache_directories(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for directory in (root, root / "tests"):
+                cache = directory / "__pycache__"
+                cache.mkdir(parents=True)
+                (cache / "sample.cpython-315.pyc").write_bytes(b"cache")
+            build_release.validate_source_tree_cleanliness(root)
+            self.assertTrue((root / "__pycache__" / "sample.cpython-315.pyc").is_file())
+
     def test_source_tree_cleanliness_detects_generated_artifacts_and_runtime_lock(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -135,7 +145,6 @@ class BuildReleaseTests(NctTestBase):
                     "coverage.xml",
                     "data/.capture.lock",
                     "htmlcov/",
-                    "nested/__pycache__/",
                     "nested/download.tmp.part",
                     "nested/module.pyc",
                     "nested/module.pyo",
@@ -1129,6 +1138,17 @@ class BuildReleaseTests(NctTestBase):
                     build_release.create_release_outputs(stage, root / "publication")
                 self.assertFalse((root / "publication").exists())
                 path.unlink()
+
+    def test_release_rejects_python_cache_files_inside_runtime(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stage = self.make_release_stage(root)
+            cache = stage / common.FROZEN_RUNTIME_DIR_NAME / "mitmproxy" / "__pycache__"
+            cache.mkdir(parents=True)
+            (cache / "http.cpython-315.pyc").write_bytes(b"cache")
+            with self.assertRaisesRegex(RuntimeError, "Python cache file found in release staging"):
+                build_release.create_release_outputs(stage, root / "publication")
+            self.assertFalse((root / "publication").exists())
 
     def test_release_archive_validates_default_config_bytes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
