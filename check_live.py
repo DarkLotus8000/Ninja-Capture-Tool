@@ -813,6 +813,14 @@ class LiveTrackingMixin:
         logger = self.logger
         lock = logger.console_lock if logger is not None else self.live_status_console_lock
         with lock:
+            if runtime.async_console_output_active():
+                self.live_status_texts[key] = text
+                if self.suppress_console_output:
+                    return
+                if logger is not None:
+                    logger._clear_progress_locked()
+                if runtime.queue_console_status((id(self), key), text, initial=initial):
+                    return
             row = self.live_status_rows.get(key)
             if not initial and row is not None and previous_text is not None and not self.suppress_console_output:
                 rewritten_row = runtime.rewrite_console_status_row(row, previous_text, text)

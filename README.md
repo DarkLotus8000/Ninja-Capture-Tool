@@ -22,7 +22,7 @@ py -3.15 ninja_capture_tool.py
 NinjaCaptureTool.exe [options]
 ```
 
-Local Capture is the default and captures `Launcher.exe` and `Warframe.x64.exe`. Captures are saved under `output/`. Press `Ctrl+R` to start a new capture session.
+Local Capture is the default and captures `Launcher.exe` and `Warframe.x64.exe`. Captures are saved under `output/`. Press `Ctrl+R` to start a new capture session. Console selection does not need to pause capture; console logs are also saved under `%LOCALAPPDATA%\DarkLotus\Ninja Capture Tool\state` (in the installation’s `console` directory).
 
 Don't use Process Monitor while using Local Capture, to prevent crashing. If Local Capture cannot be used or noticeably reduces network bandwidth on your system, use `-m system-proxy` instead.
 

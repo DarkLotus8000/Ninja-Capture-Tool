@@ -2124,7 +2124,203 @@ class SessionTests(NctTestBase):
         self.assertEqual(calls[1], f"System Proxy - Ninja Capture Tool (v{common.display_version()})")
         self.assertEqual(calls[-1], "Original Title")
 
-    def test_suspend_console_quick_edit_restores_original_mode_after_startup_scope(self) -> None:
+    def test_foreground_console_preserves_quick_edit_when_output_is_isolated(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            stdout, stderr = io.StringIO(), io.StringIO()
+            rendered = []
+            path = Path(tmp) / "console.log"
+            output = nct_runtime._ConsoleOutput(
+                {"stdout": (stdout, 1, True), "stderr": (stderr, 2, False)},
+                lambda handle, text: rendered.append((handle, text)), path,
+            )
+            with (
+                mock.patch.object(nct_runtime.sys, "platform", "win32"),
+                mock.patch.object(nct_runtime, "_create_console_output", return_value=output),
+                mock.patch.object(nct_runtime._QuickEditGuard, "disable") as disable,
+                contextlib.redirect_stdout(stdout),
+                contextlib.redirect_stderr(stderr),
+            ):
+                with nct_runtime.foreground_console():
+                    self.assertTrue(nct_runtime.async_console_output_active())
+                    disable.assert_not_called()
+                    print("Processing")
+                    print("ERROR: Example", file=sys.stderr, flush=True)
+                self.assertIs(sys.stdout, stdout)
+                self.assertIs(sys.stderr, stderr)
+                self.assertFalse(nct_runtime.async_console_output_active())
+            self.assertEqual("".join(text for _, text in rendered), "Processing\nERROR: Example\n")
+            self.assertEqual(path.read_text(encoding="utf-8"), "Processing\nERROR: Example\n")
+
+    def test_native_console_writer_uses_utf16_and_does_not_wrap_redirected_streams(self) -> None:
+        writes = []
+        kernel = SimpleNamespace(
+            GetConsoleMode=mock.Mock(return_value=1),
+            WriteConsoleW=mock.Mock(),
+        )
+
+        def write_console(handle, buffer, length, written, reserved):
+            writes.append((handle, nct_runtime.ctypes.string_at(buffer, length * 2).decode("utf-16-le")))
+            written._obj.value = length
+            return 1
+
+        kernel.WriteConsoleW.side_effect = write_console
+        tty = SimpleNamespace(isatty=lambda: True, fileno=lambda: 1, encoding="utf-8", errors="replace", flush=lambda: None)
+        redirected = io.StringIO()
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(nct_runtime.ctypes, "WinDLL", return_value=kernel, create=True),
+            mock.patch.dict(sys.modules, {"msvcrt": SimpleNamespace(get_osfhandle=lambda fd: 23)}),
+            mock.patch.object(common, "runtime_state_directory", return_value=Path(tmp)),
+            mock.patch.object(common, "console_supports_color", return_value=False),
+            mock.patch.object(nct_runtime.os, "get_terminal_size", return_value=os.terminal_size((100, 25))),
+            contextlib.redirect_stdout(tty),
+            contextlib.redirect_stderr(redirected),
+        ):
+            output = nct_runtime._create_console_output()
+            self.assertIsNotNone(output)
+            assert output is not None
+            self.assertEqual(set(output.streams), {"stdout"})
+            output.streams["stdout"].write("Unicode: é 🌟\n")
+            output.close()
+            self.assertEqual(output.size.columns, 100)
+            self.assertEqual(writes, [(23, "Unicode: é 🌟\r\n")])
+
+    def test_selected_console_does_not_block_progress_errors_or_cleanup(self) -> None:
+        entered = threading.Event()
+        release = threading.Event()
+        completed = threading.Event()
+
+        def selected(handle, text):
+            entered.set()
+            release.wait(5)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "console.log"
+            output = nct_runtime._ConsoleOutput({"stdout": (io.StringIO(), 1, True)}, selected, path)
+            stream = output.streams["stdout"]
+            try:
+                stream.write("Starting\n")
+                self.assertTrue(entered.wait(1))
+
+                def process():
+                    with contextlib.redirect_stdout(stream):
+                        # Neither progress rendering nor color/width checks may
+                        # reach the blocked native console.
+                        for i in range(5000):
+                            print(f"Result {i}")
+                        stream.write("\rDownloading...")
+                        common.print_console("ERROR: Download failed", flush=True)
+                        self.assertEqual(common.console_supports_color(stream), os.environ.get("NO_COLOR") is None)
+                        self.assertEqual(common.console_size().columns, 120)
+                    completed.set()
+
+                thread = threading.Thread(target=process, daemon=True)
+                thread.start()
+                self.assertTrue(completed.wait(2), "capture output blocked during selection")
+                thread.join(1)
+                self.assertLessEqual(len(output.pending), 4096)
+                self.assertLessEqual(output.pending_chars, 2 * 1024 * 1024)
+                started = time.monotonic()
+                output.close()
+                self.assertLess(time.monotonic() - started, 2)
+                log = path.read_text(encoding="utf-8")
+                self.assertIn("Starting\nResult 0\n", log)
+                self.assertIn("Result 4999\nERROR: Download failed\n", log)
+                self.assertNotIn("Downloading...", log)
+                self.assertNotIn("\x1b", log)
+                stream.flush()
+            finally:
+                release.set()
+                if not output.closing:
+                    output.close()
+                output.thread.join(1)
+
+    def test_console_hotkey_poll_does_not_wait_for_blocked_native_input(self) -> None:
+        entered = threading.Event()
+        release = threading.Event()
+        crt = SimpleNamespace(_kbhit=mock.Mock(), _getwch=mock.Mock(return_value="\x12"))
+
+        def hit():
+            entered.set()
+            release.wait(5)
+            return 0
+
+        crt._kbhit.side_effect = hit
+        with tempfile.TemporaryDirectory() as tmp:
+            output = nct_runtime._ConsoleOutput(
+                {"stdout": (io.StringIO(), 1, False)}, lambda *args: None, Path(tmp) / "console.log"
+            )
+            try:
+                with mock.patch.object(nct_runtime.ctypes, "CDLL", return_value=crt):
+                    self.assertEqual(output.poll_input(), [])
+                    self.assertTrue(entered.wait(1))
+                    self.assertEqual(output.poll_input(), [])
+                    output.input_chars.append("\x12")
+                    self.assertEqual(output.poll_input(), ["\x12"])
+                    output.close()
+            finally:
+                release.set()
+                if not output.closing:
+                    output.close()
+                if output.input_thread:
+                    output.input_thread.join(1)
+
+    def test_queued_live_status_rewrites_on_console_renderer_not_producer(self) -> None:
+        rendered = []
+        calls = []
+        with tempfile.TemporaryDirectory() as tmp:
+            output = nct_runtime._ConsoleOutput(
+                {"stdout": (io.StringIO(), 1, False)},
+                lambda handle, text: rendered.append(text), Path(tmp) / "console.log",
+            )
+            try:
+                with (
+                    mock.patch.object(nct_runtime, "console_status_row", side_effect=lambda text: calls.append(threading.current_thread()) or 7),
+                    mock.patch.object(nct_runtime, "rewrite_console_status_row", side_effect=lambda *args: calls.append(threading.current_thread()) or 7) as rewrite,
+                ):
+                    output.queue_status("steam", "[Steam] Checking...", initial=True)
+                    output.queue_status("steam", "[Steam] Manifest: 123", initial=False)
+                    output.close()
+                rewrite.assert_called_once_with(7, "[Steam] Checking...", "[Steam] Manifest: 123")
+                self.assertEqual(calls, [output.thread, output.thread])
+                self.assertEqual(rendered, ["[Steam] Checking...\n"])
+                self.assertIn("[Steam] Manifest: 123\n", output.log_path.read_text(encoding="utf-8"))
+            finally:
+                if not output.closing:
+                    output.close()
+
+    def test_console_backlog_reports_omitted_output_and_preserves_log(self) -> None:
+        entered = threading.Event()
+        release = threading.Event()
+        rendered = []
+
+        def write(handle, text):
+            if not entered.is_set():
+                entered.set()
+                release.wait(5)
+            rendered.append(text)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            output = nct_runtime._ConsoleOutput({"stdout": (io.StringIO(), 1, False)}, write, Path(tmp) / "console.log")
+            try:
+                output.enqueue(1, "Beginning\n")
+                self.assertTrue(entered.wait(1))
+                for i in range(5000):
+                    output.enqueue(1, f"Line {i}\n")
+                release.set()
+                output.close()
+                display = "".join(rendered)
+                self.assertIn("904 console writes omitted", display)
+                self.assertIn("Line 4999\n", display)
+                log = output.log_path.read_text(encoding="utf-8")
+                self.assertIn("Line 0\n", log)
+                self.assertIn("Line 4999\n", log)
+            finally:
+                release.set()
+                if not output.closing:
+                    output.close()
+
+    def test_foreground_console_fallback_restores_original_mode_after_startup_scope(self) -> None:
         original_mode = 0x00E7
         calls: list[tuple[int, int]] = []
 
@@ -2159,7 +2355,7 @@ class SessionTests(NctTestBase):
             mock.patch.object(nct.ctypes, "WinDLL", return_value=Kernel32(), create=True),
         ):
             with self.assertRaisesRegex(RuntimeError, "startup failed"):
-                with nct_runtime.suspend_console_quick_edit():
+                with nct_runtime.foreground_console():
                     self.assertEqual(calls, [(123, original_mode & ~0x0040)])
                     raise RuntimeError("startup failed")
 
@@ -2188,11 +2384,11 @@ class SessionTests(NctTestBase):
         )
         with (mock.patch.object(nct.sys, "platform", "win32"),
               mock.patch.object(nct.ctypes, "WinDLL", return_value=kernel, create=True),
-              nct_runtime.suspend_console_quick_edit()):
+              nct_runtime.foreground_console()):
             self.assertEqual(modes, [])
-            nct_runtime._disable_console_quick_edit()
+            nct_runtime._prepare_foreground_console()
             self.assertEqual(modes, [(123, 0x0087)])
-            with nct_runtime.suspend_console_quick_edit():
+            with nct_runtime.foreground_console():
                 self.assertEqual(current_mode, 0x0087)
             self.assertEqual(current_mode, 0x0087)
         self.assertEqual(modes, [(123, 0x0087), (123, 0x0047)])
@@ -2213,43 +2409,43 @@ class SessionTests(NctTestBase):
         with (mock.patch.object(nct.sys, "platform", "win32"),
               mock.patch.object(nct.ctypes, "WinDLL", return_value=kernel, create=True),
               self.assertRaises(nct_runtime.ConsoleQuickEditError)):
-            with nct_runtime.suspend_console_quick_edit():
+            with nct_runtime.foreground_console():
                 self.fail("Foreground work must not start with QuickEdit enabled.")
         kernel.CloseHandle.assert_called_once_with(123)
 
     def test_atexit_cleanup_still_runs_when_quick_edit_cannot_be_disabled(self) -> None:
         session = mock.Mock(cleaned_up=False)
-        with (mock.patch.object(nct_runtime, "suspend_console_quick_edit",
+        with (mock.patch.object(nct_runtime, "foreground_console",
                                 side_effect=nct_runtime.ConsoleQuickEditError("mode inaccessible")),
               mock.patch.object(nct, "print_warning")):
             nct._cleanup_capture_at_exit(session)
         session.cleanup.assert_called_once_with()
 
-    def test_launcherless_keeps_quick_edit_disabled_through_work(self) -> None:
+    def test_launcherless_keeps_console_protection_through_work(self) -> None:
         import patch_workflow
         events = []
 
         @contextlib.contextmanager
         def suspend():
-            events.append("disabled")
+            events.append("protected")
             try:
                 yield
             finally:
                 events.append("restored")
 
         def run_patch(args):
-            self.assertEqual(events, ["disabled"])
+            self.assertEqual(events, ["protected"])
             return 0
 
         with (mock.patch.object(nct.sys, "platform", "win32"),
-              mock.patch.object(nct_runtime, "suspend_console_quick_edit", side_effect=suspend),
+              mock.patch.object(nct_runtime, "foreground_console", side_effect=suspend),
               mock.patch.object(nct_runtime, "show_console_window"),
               mock.patch.object(nct_runtime, "set_console_title") as title,
               mock.patch.object(nct, "capture_lock", side_effect=contextlib.nullcontext),
               mock.patch.object(patch_workflow, "run_patch_command", side_effect=run_patch)):
             self.assertEqual(nct.main(["--launcherless", "--steam-base", "base"]), 0)
         title.assert_called_once_with("launcherless")
-        self.assertEqual(events, ["disabled", "restored"])
+        self.assertEqual(events, ["protected", "restored"])
 
     def test_show_console_window_marks_only_allocated_console_as_nct_created(self) -> None:
         with (
@@ -3538,7 +3734,7 @@ class SessionTests(NctTestBase):
         with self.assertRaises(KeyboardInterrupt):
             handlers[99](99, None)
 
-    def test_main_suspends_quick_edit_through_capture_wait_and_cleanup(self) -> None:
+    def test_main_protects_console_through_capture_wait_and_cleanup(self) -> None:
         events: list[str] = []
         options = dict(nct_config.DEFAULT_CONFIG, capture_mode="local", output_root=Path("output"), output_path=None)
         config = dict(nct_config.DEFAULT_CONFIG)
@@ -3567,7 +3763,7 @@ class SessionTests(NctTestBase):
             mock.patch.object(nct, "_warn_stale_update_recovery_backups"),
             mock.patch.object(nct, "_load_startup_config_and_options", return_value=(config, None, options)),
             mock.patch.object(nct_runtime, "show_console_window", side_effect=lambda: events.append("show-console")),
-            mock.patch.object(nct_runtime, "suspend_console_quick_edit", side_effect=suspend_quick_edit),
+            mock.patch.object(nct_runtime, "foreground_console", side_effect=suspend_quick_edit),
             mock.patch.object(
                 nct_config,
                 "clean_duplicate_config_processes",

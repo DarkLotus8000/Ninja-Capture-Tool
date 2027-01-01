@@ -36,6 +36,7 @@ from common import (
     cleanup_temp_root_if_empty,
     cleanup_temporary_file,
     compare_versions,
+    console_size,
     format_bytes,
     parse_json,
     parse_version,
@@ -311,7 +312,7 @@ class _UpdateProgress:
 
     def _render_interactive(self, now: float) -> None:
         try:
-            width = max(1, shutil.get_terminal_size(fallback=(120, 24)).columns - 1)
+            width = max(1, console_size(fallback=(120, 24)).columns - 1)
         except OSError:
             width = 119
         message = self._truncate(self._message(now), width)

@@ -5,7 +5,6 @@ import argparse
 import hashlib
 import os
 import re
-import shutil
 import subprocess
 import sys
 import threading
@@ -56,7 +55,7 @@ class SessionLogger:
         if self._progress_width <= 0:
             return
         try:
-            width = max(0, shutil.get_terminal_size((120, 24)).columns - 1)
+            width = max(0, common.console_size((120, 24)).columns - 1)
             sys.stdout.write("\r" + (" " * min(self._progress_width, width)) + "\r")
             sys.stdout.flush()
         except (OSError, ValueError):
@@ -70,7 +69,7 @@ class SessionLogger:
             if self._closed:
                 return
             try:
-                width = max(1, shutil.get_terminal_size(fallback=(120, 24)).columns - 1)
+                width = max(1, common.console_size(fallback=(120, 24)).columns - 1)
             except OSError:
                 width = 119
             display_message = message
@@ -2239,11 +2238,16 @@ class CaptureSession(LiveTrackingMixin):
         except (AttributeError, ImportError, OSError, ValueError):
             return
 
-        while msvcrt.kbhit():
-            character = msvcrt.getwch()
-            if character in {"\x00", "\xe0"}:
-                msvcrt.getwch()
-                continue
+        def synchronous_input():
+            while msvcrt.kbhit():
+                character = msvcrt.getwch()
+                if character in {"\x00", "\xe0"}:
+                    msvcrt.getwch()
+                    continue
+                yield character
+
+        characters = runtime.poll_console_input()
+        for character in synchronous_input() if characters is None else characters:
             state = self.restart_prompt_state
             if state is not None and character == "\x03":
                 self._cancel_restart_prompt()

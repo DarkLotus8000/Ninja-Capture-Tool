@@ -615,13 +615,24 @@ def _run_tracked_build_process(
 def build_executable(dist: Path, work: Path, specs: Path, version_file: Path, manifest_file: Path) -> Path:
     global _ACTIVE_BUILD_PROCESS
     print("[Compiling] NinjaCaptureTool.exe")
+    from runtime import async_console_output_active
+
+    output_options = {}
+    if async_console_output_active():
+        output_options = dict(stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                              errors="replace", creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     process = subprocess.Popen(
         pyinstaller_command(dist, work, specs, version_file, manifest_file),
         cwd=ROOT,
         env=release_build_environment(),
+        **output_options,
     )
     _ACTIVE_BUILD_PROCESS = process
     try:
+        if output_options:
+            with process.stdout:
+                for line in process.stdout:
+                    print(line, end="", file=sys.stderr, flush=True)
         returncode = process.wait()
     except BaseException:
         _terminate_active_build_process()
@@ -1268,10 +1279,10 @@ def main(argv: list[str] | None = None) -> int:
 def run_main_with_console_title(argv: list[str]) -> int:
     if sys.platform != "win32":
         return main(argv)
-    from runtime import ConsoleQuickEditError, suspend_console_quick_edit
+    from runtime import ConsoleQuickEditError, foreground_console
 
     try:
-        with suspend_console_quick_edit():
+        with foreground_console():
             kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
             kernel32.GetConsoleTitleW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint]
             kernel32.GetConsoleTitleW.restype = ctypes.c_uint

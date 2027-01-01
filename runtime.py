@@ -10,7 +10,9 @@ import shutil
 import ssl
 import subprocess
 import sys
+import threading
 import time
+from collections import deque
 from contextlib import contextmanager
 from ctypes import wintypes
 from pathlib import Path
@@ -576,6 +578,280 @@ def _restore_console_title() -> None:
 def console_was_created_by_nct() -> bool:
     return _CONSOLE_CREATED_BY_NCT
 
+class _ConsoleStream:
+    def __init__(self, output, stream, handle: int, color: bool):
+        self.output = output
+        self.stream = stream
+        self.handle = handle
+        self._nct_console_color = color
+        self.encoding = stream.encoding
+        self.errors = stream.errors
+
+    @property
+    def _nct_console_size(self):
+        return self.output.size
+
+    def isatty(self) -> bool:
+        return True
+
+    def fileno(self) -> int:
+        return self.stream.fileno()
+
+    def write(self, text: str) -> int:
+        self.output.enqueue(self.handle, text)
+        return len(text)
+
+    def flush(self) -> None:
+        self.output.flush_log()
+
+class _ConsoleOutput:
+    def __init__(self, streams, write_native, log_path: Path):
+        self.write_native = write_native
+        self.log_path = log_path
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        self.log = log_path.open("x", encoding="utf-8", errors="backslashreplace", buffering=1)
+        self.condition = threading.Condition()
+        self.pending = deque()
+        self.pending_chars = 0
+        self.dropped = 0
+        self.closing = False
+        self.failed = False
+        self.size = os.terminal_size((120, 24))
+        self.streams = {
+            name: _ConsoleStream(self, stream, handle, color)
+            for name, (stream, handle, color) in streams.items()
+        }
+        self.stdout = self.streams.get("stdout")
+        self.status_rows = {}
+        self.input_stop = threading.Event()
+        self.input_chars = deque(maxlen=4096)
+        self.input_thread = None
+        self.thread = threading.Thread(target=self._render, name="nct-console-output", daemon=True)
+        try:
+            self.thread.start()
+        except RuntimeError:
+            self.log.close()
+            raise
+
+    def enqueue(self, handle: int, text: str, action=None) -> None:
+        if not text:
+            return
+        with self.condition:
+            if self.closing:
+                return
+            # Progress frames are transient; permanent output remains readable even
+            # if classic console selection holds WriteConsoleW indefinitely.
+            if self.log is not None and (not text.startswith("\r") or "\n" in text):
+                try:
+                    self.log.write(re.sub(r"\x1b\[[0-9;]*m", "", text) if "\x1b" in text else text)
+                except OSError:
+                    self._log_failed_locked(handle)
+            if self.failed:
+                return
+            self._append_locked(handle, text, action)
+
+    def _append_locked(self, handle, text, action=None) -> None:
+        # Keep memory bounded when selection outlasts a large download. The
+        # complete permanent output is written to disk before any eviction.
+        self.pending.append((handle, text, action))
+        self.pending_chars += len(text)
+        while len(self.pending) > 4096 or self.pending_chars > 2 * 1024 * 1024:
+            _, old, _ = self.pending.popleft()
+            self.pending_chars -= len(old)
+            self.dropped += 1
+        self.condition.notify()
+
+    def _log_failed_locked(self, handle: int) -> None:
+        try:
+            self.log.close()
+        except OSError:
+            pass
+        self.log = None
+        if not self.failed:
+            self._append_locked(handle, "\nWARNING: Could not write the console log.\n")
+
+    def flush_log(self) -> None:
+        with self.condition:
+            if not self.closing and self.log is not None:
+                try:
+                    self.log.flush()
+                except OSError:
+                    self._log_failed_locked(next(iter(self.streams.values())).handle)
+
+    def _render(self) -> None:
+        last_size_check = 0.0
+        while True:
+            with self.condition:
+                self.condition.wait_for(lambda: self.pending or self.closing)
+                if not self.pending:
+                    return
+                handle, text, action = self.pending.popleft()
+                self.pending_chars -= len(text)
+                if action is None:
+                    chunks = [text]
+                    length = len(text)
+                    while self.pending and length < 16384:
+                        next_handle, next_text, next_action = self.pending[0]
+                        if next_handle != handle or next_action is not None or length + len(next_text) > 16384:
+                            break
+                        self.pending.popleft()
+                        self.pending_chars -= len(next_text)
+                        length += len(next_text)
+                        chunks.append(next_text)
+                    text = "".join(chunks)
+                dropped = self.dropped
+                self.dropped = 0
+            try:
+                now = time.monotonic()
+                if self.stdout is not None and now - last_size_check >= 0.25:
+                    last_size_check = now
+                    try:
+                        self.size = os.get_terminal_size(self.stdout.fileno())
+                    except OSError:
+                        pass
+                if dropped:
+                    self.status_rows.clear()
+                    detail = f"Full console log: {common.display_path_text(self.log_path)}" if self.log is not None else "Console log unavailable."
+                    self.write_native(handle, f"\nWARNING: {dropped:,} console writes omitted while the console was busy. {detail}\n")
+                if action is None:
+                    self.write_native(handle, text)
+                else:
+                    action()
+            except (OSError, ValueError):
+                with self.condition:
+                    self.failed = True
+                    self.pending.clear()
+                    self.pending_chars = 0
+                return
+
+    def queue_status(self, key, text: str, *, initial: bool) -> bool:
+        stream = self.stdout
+        if stream is None:
+            return False
+
+        def render():
+            row, previous = self.status_rows.get(key, (None, None))
+            if not initial and row is not None:
+                row = rewrite_console_status_row(row, previous, text)
+                if row is not None:
+                    self.status_rows[key] = (row, text)
+                    return
+            row = console_status_row(text)
+            self.write_native(stream.handle, common.style_console_text(text, stream) + "\n")
+            self.status_rows[key] = (row, text)
+
+        self.enqueue(stream.handle, text + "\n", render)
+        return True
+
+    def poll_input(self) -> list[str]:
+        if self.input_thread is None:
+            # ctypes releases the GIL around CRT calls, even if a console input
+            # operation waits on the host. Never let it stall the capture loop.
+            try:
+                crt = ctypes.CDLL("ucrtbase", use_errno=True)
+                crt._kbhit.restype = ctypes.c_int
+                crt._getwch.restype = ctypes.c_wchar
+            except (AttributeError, OSError):
+                # If the CRT cannot be loaded, keep capture running rather than
+                # falling back to potentially blocking input on the main thread.
+                self.input_thread = False
+                self.enqueue(next(iter(self.streams.values())).handle, "WARNING: Console restart hotkey unavailable.\n")
+                return []
+
+            def read_input():
+                while not self.input_stop.is_set():
+                    if not crt._kbhit():
+                        self.input_stop.wait(0.05)
+                        continue
+                    character = crt._getwch()
+                    if character in {"\x00", "\xe0"}:
+                        crt._getwch()
+                    else:
+                        self.input_chars.append(character)
+
+            self.input_thread = threading.Thread(target=read_input, name="nct-console-input", daemon=True)
+            self.input_thread.start()
+        characters = []
+        while self.input_chars:
+            try:
+                characters.append(self.input_chars.popleft())
+            except IndexError:
+                break
+        return characters
+
+    def close(self) -> None:
+        self.input_stop.set()
+        with self.condition:
+            self.closing = True
+            if self.log is not None:
+                try:
+                    self.log.close()
+                except OSError:
+                    pass
+            self.condition.notify_all()
+        # The renderer uses WriteConsoleW directly, not Python's buffered
+        # stdout lock. It is safe to abandon it when the host is selecting text.
+        self.thread.join(timeout=1.0)
+        if self.thread.is_alive():
+            with self.condition:
+                self.pending.clear()
+                self.pending_chars = 0
+
+def _create_console_output() -> _ConsoleOutput | None:
+    try:
+        import msvcrt
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.GetConsoleMode.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        kernel32.GetConsoleMode.restype = wintypes.BOOL
+        kernel32.WriteConsoleW.argtypes = [wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD,
+                                           ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p]
+        kernel32.WriteConsoleW.restype = wintypes.BOOL
+        streams = {}
+        for name in ("stdout", "stderr"):
+            stream = getattr(sys, name)
+            if stream is None or not stream.isatty():
+                continue
+            handle = msvcrt.get_osfhandle(stream.fileno())
+            mode = wintypes.DWORD()
+            if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+                stream.flush()
+                streams[name] = (stream, handle, common.console_supports_color(stream))
+        if not streams:
+            return None
+
+        def write_native(handle: int, text: str) -> None:
+            text = text.replace("\r\n", "\n").replace("\n", "\r\n")
+            for start in range(0, len(text), 4096):
+                payload = text[start:start + 4096].encode("utf-16-le", errors="replace")
+                buffer = ctypes.create_string_buffer(payload)
+                units = len(payload) // 2
+                offset = 0
+                while offset < units:
+                    written = wintypes.DWORD()
+                    if not kernel32.WriteConsoleW(handle, ctypes.byref(buffer, offset * 2), units - offset,
+                                                   ctypes.byref(written), None) or not written.value:
+                        raise OSError("Could not write console output.")
+                    offset += written.value
+
+        log_name = time.strftime("%Y-%m-%d_%H-%M-%S") + f"-{os.getpid()}-{time.time_ns() % 1000000000:09d}.log"
+        log_path = common.io_path(common.runtime_state_directory() / "console" / log_name)
+        return _ConsoleOutput(streams, write_native, log_path)
+    except (AttributeError, ImportError, OSError, RuntimeError, ValueError):
+        return None
+
+def async_console_output_active() -> bool:
+    return _CONSOLE_OUTPUT is not None
+
+def queue_console_status(key, text: str, *, initial: bool = False) -> bool:
+    output = _CONSOLE_OUTPUT
+    return output is not None and output.queue_status(key, text, initial=initial)
+
+def poll_console_input() -> list[str] | None:
+    if _CONSOLE_OUTPUT is None:
+        return None
+    return _CONSOLE_OUTPUT.poll_input()
+
 class ConsoleQuickEditError(RuntimeError):
     pass
 
@@ -661,24 +937,40 @@ class _QuickEditGuard:
             self.modified = False
 
 _QUICK_EDIT_GUARD: _QuickEditGuard | None = None
+_CONSOLE_OUTPUT: _ConsoleOutput | None = None
 
-def _disable_console_quick_edit() -> None:
-    if _QUICK_EDIT_GUARD is not None:
+def _prepare_foreground_console() -> None:
+    global _CONSOLE_OUTPUT
+    if _QUICK_EDIT_GUARD is None or _CONSOLE_OUTPUT is not None:
+        return
+    output = _create_console_output()
+    if output is None:
         _QUICK_EDIT_GUARD.disable()
+        return
+    _CONSOLE_OUTPUT = output
+    for name, stream in output.streams.items():
+        setattr(sys, name, stream)
+    _QUICK_EDIT_GUARD.restore()
 
 @contextmanager
-def suspend_console_quick_edit():
-    """Disable QuickEdit for the entire foreground operation, including cleanup."""
-    global _QUICK_EDIT_GUARD
+def foreground_console():
+    """Isolate foreground console writes, disabling QuickEdit only as a fallback."""
+    global _QUICK_EDIT_GUARD, _CONSOLE_OUTPUT
     if sys.platform != "win32" or os.environ.get("NCT_HEADLESS") == "1" or _QUICK_EDIT_GUARD is not None:
         yield
         return
     guard = _QuickEditGuard()
     _QUICK_EDIT_GUARD = guard
     try:
-        guard.disable()
+        _prepare_foreground_console()
         yield
     finally:
+        output = _CONSOLE_OUTPUT
+        if output is not None:
+            output.close()
+            for name, stream in output.streams.items():
+                setattr(sys, name, stream.stream)
+        _CONSOLE_OUTPUT = None
         _QUICK_EDIT_GUARD = None
         guard.restore()
 
@@ -718,13 +1010,13 @@ def show_console_window() -> None:
     if sys.platform != "win32":
         return
     if not getattr(sys, "frozen", False):
-        _disable_console_quick_edit()
+        _prepare_foreground_console()
         set_console_title()
         return
     if os.environ.get("NCT_HEADLESS") == "1":
         return
     if restore_redirected_standard_streams():
-        _disable_console_quick_edit()
+        _prepare_foreground_console()
         set_console_title()
         return
     try:
@@ -741,14 +1033,14 @@ def show_console_window() -> None:
                 if not kernel32.AllocConsole():
                     return
                 _CONSOLE_CREATED_BY_NCT = True
-        # The foreground guard may have started before this console existed.
-        _disable_console_quick_edit()
         try:
             sys.stdin = open("CONIN$", "r", encoding="utf-8", errors="replace")
             sys.stdout = open("CONOUT$", "w", encoding="utf-8", errors="replace", buffering=1)
             sys.stderr = open("CONOUT$", "w", encoding="utf-8", errors="replace", buffering=1)
         except OSError:
             pass
+        # The foreground scope may have started before the console existed.
+        _prepare_foreground_console()
         window = kernel32.GetConsoleWindow()
         if window:
             user32.ShowWindow(window, 5)

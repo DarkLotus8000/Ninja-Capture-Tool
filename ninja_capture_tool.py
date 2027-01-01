@@ -600,7 +600,7 @@ def main(argv: list[str] | None = None) -> int:
     if "--proxy-worker" in actual_argv or actual_argv[:1] == [UPDATE_INSTALLER_ARGUMENT]:
         return _run_main(actual_argv)
     try:
-        with nct_runtime.suspend_console_quick_edit():
+        with nct_runtime.foreground_console():
             return _run_main(actual_argv)
     except nct_runtime.ConsoleQuickEditError as exc:
         print_error(exc)
@@ -609,7 +609,7 @@ def main(argv: list[str] | None = None) -> int:
 def _cleanup_capture_at_exit(session: CaptureSession) -> None:
     if not session.cleaned_up:
         try:
-            with nct_runtime.suspend_console_quick_edit():
+            with nct_runtime.foreground_console():
                 session.cleanup()
         except nct_runtime.ConsoleQuickEditError as exc:
             print_warning(exc)

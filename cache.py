@@ -59,7 +59,7 @@ SUPPORTED_MANIFEST_VERSION = 14
 MANIFEST_INFO_SIZE_MASK = 0x1FFFFFFF
 from common import (
     ANSI_CYAN, TOOL_DIR, color_console_token as _color, console_supports_color as _enable_console_colors,
-    console_text_width, display_path_text, fit_console_text, format_bytes as _format_bytes,
+    console_size, console_text_width, display_path_text, fit_console_text, format_bytes as _format_bytes,
     format_duration as _format_duration, is_windows_reserved_device_name, print_console,
     resolve_io_path, style_console_text, transfer_fields, validate_windows_path_component,
 )
@@ -316,7 +316,7 @@ def _wait_for_disk_space(
                 f"[Waiting] {_color(_format_bytes(needed), ANSI_CYAN, sys.stdout)} needed / "
                 f"{_format_bytes(free)} available | Free disk space to continue | "
             )
-            width = max(20, shutil.get_terminal_size((120, 24)).columns)
+            width = max(20, console_size((120, 24)).columns)
             available = max(4, width - len(plain_prefix) - 1)
             shown = display_name
             if len(shown) > available:
@@ -385,7 +385,7 @@ class TransientLine:
         # in the same write so shorter updates cannot leave stale characters and
         # no empty frame is displayed between updates.
         global _ACTIVE_TRANSIENT
-        columns = max(1, shutil.get_terminal_size((120, 24)).columns)
+        columns = max(1, console_size((120, 24)).columns)
         max_width = max(0, columns - 1)
         if console_text_width(plain_text) > max_width:
             plain_text = fit_console_text(plain_text, max_width)
@@ -407,7 +407,7 @@ class TransientLine:
         with _CONSOLE_LOCK:
             if not self.interactive or not self._visible:
                 return
-            columns = max(1, shutil.get_terminal_size((120, 24)).columns)
+            columns = max(1, console_size((120, 24)).columns)
             clear_width = min(self._previous_width, max(0, columns - 1))
             sys.stdout.write("\r" + (" " * clear_width) + "\r")
             if not defer_flush:
@@ -458,7 +458,7 @@ class ActivityProgress:
             else None
         )
 
-        width = max(20, shutil.get_terminal_size((120, 24)).columns)
+        width = max(20, console_size((120, 24)).columns)
         max_width = max(1, width - 1)
         plain_prefix = f"[{self.label}] {active}"
         styled_prefix = f"[{self.label}] {_color(active, ANSI_CYAN, sys.stdout)}"
@@ -540,7 +540,7 @@ class DownloadProgress:
         return (self.samples[-1][1] - self.samples[0][1]) / elapsed
 
     def _display_path(self, prefix_len: int) -> str:
-        width = shutil.get_terminal_size((120, 24)).columns
+        width = console_size((120, 24)).columns
         available = max(4, width - prefix_len - 1)
         if len(self.name) <= available:
             return self.name
@@ -560,7 +560,7 @@ class DownloadProgress:
         else:
             progress = _format_bytes(self.completed)
         speed_text = f"{_format_bytes(int(speed))}/s"
-        width = max(20, shutil.get_terminal_size((120, 24)).columns)
+        width = max(20, console_size((120, 24)).columns)
         plain_prefix = f"[{self.label}] {progress} | {speed_text} | "
         styled_prefix = (
             f"[{self.label}] {_color(progress, ANSI_CYAN, sys.stdout)} | {speed_text} | "
@@ -648,7 +648,7 @@ class OverallDownloadProgress:
             f"{speed_text} | {eta_text} | {file_text}"
         )
 
-        width = max(20, shutil.get_terminal_size((120, 24)).columns)
+        width = max(20, console_size((120, 24)).columns)
         max_width = max(1, width - 1)
         if len(plain_prefix) > max_width:
             plain_prefix = f"[Saving] {progress} | {speed_text} | {eta_text}"
@@ -4797,7 +4797,7 @@ def _load_packages_parent_index(
     progress = TransientLine(show_after=0.0)
     try:
         for path, match in candidates:
-            width = max(20, shutil.get_terminal_size((120, 24)).columns)
+            width = max(20, console_size((120, 24)).columns)
             plain_prefix = "[Analyzing Packages] working | "
             available = max(4, width - len(plain_prefix) - 1)
             if len(path.name) <= available:

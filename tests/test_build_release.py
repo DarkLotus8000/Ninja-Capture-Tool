@@ -797,6 +797,33 @@ class BuildReleaseTests(NctTestBase):
         self.assertNotIn("--uac-admin", command)
         self.assertNotIn("--uac-uiaccess", command)
 
+    def test_build_compiler_output_is_piped_when_console_rendering_is_isolated(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dist = root / "dist"
+            distribution = dist / "NinjaCaptureTool"
+            (distribution / common.FROZEN_RUNTIME_DIR_NAME).mkdir(parents=True)
+            (distribution / common.FROZEN_RUNTIME_DIR_NAME / "python315.dll").write_bytes(b"runtime")
+            executable = distribution / "NinjaCaptureTool.exe"
+            executable.write_bytes(b"exe")
+            process = mock.Mock()
+            process.stdout = io.StringIO("PyInstaller warning\n")
+            process.wait.return_value = 0
+            console = io.StringIO()
+            with (
+                mock.patch.object(nct_runtime, "async_console_output_active", return_value=True),
+                mock.patch.object(build_release.subprocess, "Popen", return_value=process) as popen,
+                mock.patch.object(build_release, "validate_pe_x64"),
+                contextlib.redirect_stderr(console),
+            ):
+                self.assertEqual(build_release.build_executable(dist, root / "work", root / "specs",
+                                                                 root / "version", root / "manifest"), executable)
+            self.assertEqual(popen.call_args.kwargs["stdout"], subprocess.PIPE)
+            self.assertEqual(popen.call_args.kwargs["stderr"], subprocess.STDOUT)
+            self.assertIn("PyInstaller warning\n", console.getvalue())
+            self.assertTrue(process.stdout.closed)
+            self.assertIsNone(build_release._ACTIVE_BUILD_PROCESS)
+
     def test_release_preflight_validates_ico_structure(self) -> None:
         build_release.validate_ico(build_release.FAVICON)
         with tempfile.TemporaryDirectory() as tmp:

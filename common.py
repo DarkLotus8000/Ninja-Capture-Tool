@@ -123,6 +123,9 @@ def console_supports_color(stream) -> bool:
     """Return whether ANSI color is safe for this interactive stream."""
     if os.environ.get("NO_COLOR") is not None:
         return False
+    cached_color = getattr(stream, "_nct_console_color", None)
+    if cached_color is not None:
+        return cached_color
     try:
         if not stream.isatty():
             return False
@@ -136,6 +139,10 @@ def console_supports_color(stream) -> bool:
         supported = _enable_windows_virtual_terminal(stream)
         _COLOR_SUPPORT_CACHE[key] = supported
         return supported
+
+def console_size(fallback: tuple[int, int] = (120, 24)) -> os.terminal_size:
+    size = getattr(sys.stdout, "_nct_console_size", None)
+    return size if size is not None else shutil.get_terminal_size(fallback)
 
 def _colored(token: str, color: str) -> str:
     return f"{color}{token}\x1b[0m"
